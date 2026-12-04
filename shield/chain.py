@@ -23,7 +23,8 @@ Two things live here:
    an object with two methods -
 
        current_height() -> int
-       anchor_observation(txid) -> AnchorObservation | None
+       anchor_observation(txid, block_hash=None)
+           -> AnchorObservation | None
 
    ``anchor_observation`` reports where a transaction carrying
    an anchor was included: the anchor bytes it carries, the
@@ -52,7 +53,25 @@ from . import evidence as ev
 __all__ = [
     "NETWORKS", "GENESIS_HASHES", "genesis_hash", "claim_reference",
     "AnchorObservation", "StaticChainObserver", "CoreObserver",
+    "ObserverConfigurationError", "CoreRPCError",
 ]
+
+
+class ObserverConfigurationError(Exception):
+    """The chain observer is not configured to answer the
+    question it was asked - for example, a Bitcoin Core node
+    without a transaction index was asked to look up a
+    confirmed transaction with no block hash to locate it.
+    This is a deployment error, never a chain fact: it must
+    never be reported as, or confused with, the transaction
+    being absent."""
+
+
+class CoreRPCError(Exception):
+    """The Bitcoin Core transport reported an RPC error (or
+    returned a malformed result) during a lookup. An RPC
+    error is not a chain fact and is never converted into
+    one - in particular, never into "transaction absent"."""
 
 # Genesis block hashes (display order), from Bitcoin Core's
 # chain parameters (src/kernel/chainparams.cpp). Public
@@ -90,11 +109,26 @@ def claim_reference(network: str, script_pubkey: bytes) -> bytes:
 class AnchorObservation:
     """One observer's report of an anchor transaction's
     inclusion: the anchor bytes the transaction carries, and
-    the block (height + hash) it was included in. The
-    optional binding fields describe the transaction itself -
-    its first input's outpoint and its first non-OP_RETURN
-    output - so migration evidence can be bound to the
-    transaction that was actually observed."""
+    the block (height + hash) it was included in.
+
+    The COMPLETE transaction shape is exposed alongside:
+    ``input_outpoints`` is every input's outpoint
+    (``"txid:vout"``, in transaction order) and ``outputs``
+    is every output as ``(index, script_pubkey_hex, value)``
+    tuples, in transaction order. Migration binding matches
+    expectations against these complete sets - a tracked
+    outpoint may be any input, and the destination may sit
+    behind change or any other output.
+
+    The legacy single-value fields (``source_outpoint``,
+    ``destination_script_pubkey``,
+    ``destination_output_index``) remain for compatibility.
+    Observers fill them positionally (first input, first
+    non-OP_RETURN output); consumers that bind a migration
+    to an expectation must NOT trust the positions - the
+    evidence issuer derives these fields from the matched
+    expectation against the complete sets (see
+    shield.evidence)."""
     txid: str
     anchor: bytes
     block_height: int
@@ -102,6 +136,8 @@ class AnchorObservation:
     source_outpoint: str = None
     destination_script_pubkey: str = None
     destination_output_index: int = None
+    input_outpoints: tuple = ()
+    outputs: tuple = ()
 
 
 class StaticChainObserver:
@@ -130,7 +166,9 @@ class StaticChainObserver:
                 destination_script_pubkey=obs.get(
                     "destination_script_pubkey"),
                 destination_output_index=obs.get(
-                    "destination_output_index"))
+                    "destination_output_index"),
+                input_outpoints=obs.get("input_outpoints"),
+                outputs=obs.get("outputs"))
         self._outpoints = {}
         for key, fact in (outpoints or {}).items():
             txid, vout = key.rsplit(":", 1)
@@ -145,7 +183,10 @@ class StaticChainObserver:
     def current_height(self) -> int:
         return self._height
 
-    def anchor_observation(self, txid: str):
+    def anchor_observation(self, txid: str, block_hash: str = None):
+        # ``block_hash`` is accepted for protocol parity with
+        # CoreObserver; a static observer's facts are already
+        # located, so the hint is not needed to find them.
         obs = self._anchors.get(txid)
         if obs is None:
             return None
@@ -157,9 +198,12 @@ class StaticChainObserver:
             destination_script_pubkey=obs[
                 "destination_script_pubkey"],
             destination_output_index=obs[
-                "destination_output_index"])
+                "destination_output_index"],
+            input_outpoints=obs["input_outpoints"],
+            outputs=obs["outputs"])
 
-    def outpoint_observation(self, txid: str, vout: int):
+    def outpoint_observation(self, txid: str, vout: int,
+                             block_hash: str = None):
         """The observer's fact about one outpoint: whether
         the creating transaction is observed in a block,
         whether the outpoint is spent, and the output's
@@ -186,14 +230,31 @@ class StaticChainObserver:
                    height: int, block_hash: str,
                    source_outpoint: str = None,
                    destination_script_pubkey: str = None,
-                   destination_output_index: int = None) -> None:
+                   destination_output_index: int = None,
+                   input_outpoints=None,
+                   outputs=None) -> None:
+        # Complete-shape facts: when the caller supplies only
+        # the legacy single values, the complete sets are
+        # synthesised from them so consumers matching against
+        # the sets see the same transaction either way.
+        if input_outpoints is None:
+            input_outpoints = (source_outpoint,) \
+                if source_outpoint is not None else ()
+        if outputs is None:
+            outputs = ((destination_output_index,
+                        destination_script_pubkey, None),) \
+                if destination_script_pubkey is not None else ()
         self._anchors[txid] = {
             "anchor": bytes(anchor), "height": int(height),
             "block_hash": block_hash,
             "source_outpoint": source_outpoint,
             "destination_script_pubkey":
                 destination_script_pubkey,
-            "destination_output_index": destination_output_index}
+            "destination_output_index": destination_output_index,
+            "input_outpoints": tuple(input_outpoints),
+            "outputs": tuple(
+                (int(o[0]), o[1], o[2] if len(o) > 2 else None)
+                for o in outputs)}
 
     def remove_anchor(self, txid: str) -> None:
         self._anchors.pop(txid, None)
@@ -228,11 +289,14 @@ class StaticChainObserver:
                 destination_script_pubkey=obs.get(
                     "destination_script_pubkey"),
                 destination_output_index=obs.get(
-                    "destination_output_index"))
+                    "destination_output_index"),
+                input_outpoints=obs.get("input_outpoints"),
+                outputs=obs.get("outputs"))
 
     # -- evidence issuance --
     def confirm_migration(self, txid: str, required_depth: int,
-                          expected: dict = None):
+                          expected: dict = None,
+                          block_hash: str = None):
         """Issue a ConfirmedMigrationTransaction if the
         migration transaction is observed at >= the required
         depth (and, when ``expected`` binding fields are
@@ -244,7 +308,7 @@ class StaticChainObserver:
         from the caller."""
         return ev.issue_confirmed_migration_transaction(
             self, txid, required_depth, network=self.network,
-            expected=expected)
+            expected=expected, block_hash=block_hash)
 
 
 class CoreObserver:
@@ -253,16 +317,54 @@ class CoreObserver:
 
     The transport is any callable ``rpc(method, params)``
     returning the JSON-RPC result value (a dict, number or
-    string) and raising - or returning None - when the node
-    reports an error. This package ships no networking: a
-    deployment supplies a transport speaking to its own node
-    (HTTP JSON-RPC, a subprocess, a test fixture). The
-    observer uses three calls: ``getblockhash`` (genesis
-    check), ``getblockcount`` (tip height),
+    string). A transport signals an RPC error by raising;
+    this observer converts that into :class:`CoreRPCError`
+    on lookup paths - an RPC error is never converted into
+    a chain fact such as "transaction absent". This package
+    ships no networking: a deployment supplies a transport
+    speaking to its own node (HTTP JSON-RPC, a subprocess,
+    a test fixture). The observer uses ``getblockhash``
+    (genesis check), ``getblockcount`` (tip height),
+    ``getindexinfo`` (deployment probe, below),
     ``getrawtransaction`` (verbose; transaction existence,
-    block inclusion, OP_RETURN payload, inputs/outputs -
-    including each output's actual scriptPubKey) and
-    ``gettxout`` (outpoint unspent check).
+    block inclusion, OP_RETURN payload, and the complete
+    input/output sets - including each output's actual
+    scriptPubKey) and ``gettxout`` (outpoint unspent check).
+
+    **The txindex deployment contract.** On a default Core
+    node (no ``-txindex``), ``getrawtransaction`` without a
+    block hash only finds transactions the node has another
+    reason to know - mempool and wallet transactions - so a
+    confirmed anchor transaction can be missed entirely,
+    and "not found" would be indistinguishable from a
+    configuration gap. This observer therefore does not
+    assume a transaction index:
+
+    * On first lookup it probes ``getindexinfo`` and
+      records whether a txindex is present.
+    * With a txindex, plain lookups are used.
+    * Without one, a lookup needs a block hash - supplied
+      per call (``anchor_observation(txid, block_hash)``,
+      ``outpoint_observation(txid, vout, block_hash)``,
+      ``confirm_migration(..., block_hash=...)``) or
+      registered ahead of time (the ``block_hash_hints``
+      constructor mapping, or ``set_block_hash_hint``) -
+      and passes it to ``getrawtransaction``, which locates
+      any transaction in that block with no index at all.
+    * Without a txindex AND without a block hash for the
+      transaction, the lookup raises
+      :class:`ObserverConfigurationError`. It never returns
+      None for that case: a configuration-caused miss must
+      never look like a genuinely absent transaction.
+
+    There is deliberately no block-scanning discovery path:
+    the primitives this observer is built on cannot locate
+    an unknown transaction's block without an index, and
+    pretending otherwise would be dishonest. The block hash
+    is part of the observation context a deployment already
+    has - it recorded the anchor transaction's inclusion, or
+    obtained the hash from its wallet, an explorer export,
+    or a peer observer.
 
     Construction verifies the node's genesis block hash
     against the configured network and raises on mismatch:
@@ -277,17 +379,52 @@ class CoreObserver:
     block reports the new block. Depth is always recomputed
     from the current tip, never cached."""
 
-    def __init__(self, transport, network: str = "mainnet"):
+    def __init__(self, transport, network: str = "mainnet",
+                 block_hash_hints: dict = None):
         if network not in NETWORKS:
             raise ValueError("unknown network %r" % (network,))
         self._rpc = transport
         self.network = network
+        self._block_hash_hints = dict(block_hash_hints or {})
+        self._txindex = None        # probed lazily, then cached
         genesis = self._call("getblockhash", [0])
         if genesis != GENESIS_HASHES[network]:
             raise ValueError(
                 "node genesis block %r does not match network "
                 "%r (%s): refusing to observe the wrong chain"
                 % (genesis, network, GENESIS_HASHES[network]))
+
+    # -- deployment configuration --
+    def set_block_hash_hint(self, txid: str,
+                            block_hash: str) -> None:
+        """Register the block a transaction was included in,
+        so lookups for it work on a node with no transaction
+        index."""
+        self._block_hash_hints[txid] = block_hash
+
+    def txindex_available(self) -> bool:
+        """Whether the node reports a transaction index.
+        Probed once via ``getindexinfo`` and cached. Raises
+        ObserverConfigurationError when the probe itself
+        fails: an observer that cannot establish its own
+        mode must not guess one."""
+        if self._txindex is None:
+            try:
+                info = self._rpc("getindexinfo", [])
+            except Exception as exc:
+                raise ObserverConfigurationError(
+                    "getindexinfo probe failed (%s): cannot "
+                    "establish whether this node has a "
+                    "transaction index, so transaction lookups "
+                    "cannot be trusted" % (exc,)) from exc
+            if not isinstance(info, dict):
+                raise ObserverConfigurationError(
+                    "getindexinfo returned %r, not an index "
+                    "map: cannot establish whether this node "
+                    "has a transaction index" % (info,))
+            entry = info.get("txindex")
+            self._txindex = bool(entry) and entry is not False
+        return self._txindex
 
     # -- transport --
     def _call(self, method, params):
@@ -296,25 +433,64 @@ class CoreObserver:
         except Exception:
             return None
 
-    def _raw_tx(self, txid):
-        tx = self._call("getrawtransaction", [txid, True])
-        return tx if isinstance(tx, dict) else None
+    def _resolve_block_hash(self, txid, block_hash):
+        if block_hash is not None:
+            return block_hash
+        return self._block_hash_hints.get(txid)
+
+    def _raw_tx(self, txid, block_hash=None):
+        """Fetch one transaction under the deployment
+        contract: txindex -> plain lookup; no txindex ->
+        block-hash lookup; neither -> ObserverConfiguration
+        Error. A transport-raised RPC error becomes
+        CoreRPCError. Returns the transaction dict, or None
+        only when the node genuinely reports no such
+        transaction in the searched scope."""
+        hint = self._resolve_block_hash(txid, block_hash)
+        if self.txindex_available():
+            params = [txid, True] + ([hint] if hint else [])
+        elif hint is not None:
+            params = [txid, True, hint]
+        else:
+            raise ObserverConfigurationError(
+                "this node has no transaction index and no "
+                "block hash is known for transaction %s: a "
+                "plain getrawtransaction would only search "
+                "the mempool and could silently miss a "
+                "confirmed transaction. Supply the block "
+                "hash (per-call argument or block-hash hint) "
+                "or run the node with -txindex" % (txid,))
+        try:
+            tx = self._rpc("getrawtransaction", params)
+        except Exception as exc:
+            raise CoreRPCError(
+                "getrawtransaction(%s) reported an RPC error: "
+                "%s" % (txid, exc)) from exc
+        if tx is None:
+            return None
+        if not isinstance(tx, dict):
+            raise CoreRPCError(
+                "getrawtransaction(%s) returned a malformed "
+                "result: %r" % (txid, tx))
+        return tx
 
     # -- observer protocol --
     def current_height(self) -> int:
         height = self._call("getblockcount", [])
         return int(height) if height is not None else 0
 
-    def anchor_observation(self, txid: str):
+    def anchor_observation(self, txid: str, block_hash: str = None):
         from .commitment import parse_op_return_script
-        tx = self._raw_tx(txid)
+        tx = self._raw_tx(txid, block_hash)
         if tx is None or "blockhash" not in tx:
             return None
         anchor = None
         destination_script = None
         destination_index = None
+        outputs = []
         for i, out in enumerate(tx.get("vout", [])):
             script_hex = out.get("scriptPubKey", {}).get("hex")
+            outputs.append((i, script_hex, out.get("value")))
             if script_hex is None:
                 continue
             found = parse_op_return_script(bytes.fromhex(script_hex))
@@ -329,20 +505,22 @@ class CoreObserver:
         if confirmations < 1:
             return None
         height = self.current_height() - confirmations + 1
-        source_outpoint = None
-        vin = tx.get("vin", [])
-        if vin and "txid" in vin[0]:
-            source_outpoint = "%s:%d" % (vin[0]["txid"],
-                                         int(vin[0]["vout"]))
+        input_outpoints = tuple(
+            "%s:%d" % (vin["txid"], int(vin["vout"]))
+            for vin in tx.get("vin", []) if "txid" in vin)
         return AnchorObservation(
             txid=txid, anchor=anchor, block_height=height,
             block_hash=tx["blockhash"],
-            source_outpoint=source_outpoint,
+            source_outpoint=input_outpoints[0]
+            if input_outpoints else None,
             destination_script_pubkey=destination_script,
-            destination_output_index=destination_index)
+            destination_output_index=destination_index,
+            input_outpoints=input_outpoints,
+            outputs=tuple(outputs))
 
-    def outpoint_observation(self, txid: str, vout: int):
-        tx = self._raw_tx(txid)
+    def outpoint_observation(self, txid: str, vout: int,
+                             block_hash: str = None):
+        tx = self._raw_tx(txid, block_hash)
         if tx is None or "blockhash" not in tx:
             return None
         unspent = self._call("gettxout", [txid, int(vout), True])
@@ -372,10 +550,11 @@ class CoreObserver:
 
     # -- evidence issuance --
     def confirm_migration(self, txid: str, required_depth: int,
-                          expected: dict = None):
+                          expected: dict = None,
+                          block_hash: str = None):
         """Issue a ConfirmedMigrationTransaction from this
         node's live observation of ``txid`` (see
         StaticChainObserver.confirm_migration)."""
         return ev.issue_confirmed_migration_transaction(
             self, txid, required_depth, network=self.network,
-            expected=expected)
+            expected=expected, block_hash=block_hash)

@@ -150,7 +150,16 @@ change addresses, and fees that confirm quickly).
    a claimant supplies. The registry is also pinned - one
    network, one explicit accepted-algorithm set, both from
    local configuration; a bundle cannot choose the network
-   or suite it is judged under.
+   or suite it is judged under. Its recorded history is a
+   hash-chained, tamper-evident event log: rebuild
+   verifies the chain before replaying it. That chain
+   alone is not authentication - an editor who recomputes
+   it wholesale produces an internally consistent export -
+   so a deployment that needs authenticated history
+   retains the registry's external checkpoint (head hash,
+   event count, state digest) separately from the export
+   and passes it to rebuild, which fails closed unless
+   the history and the rebuilt state match it.
 7. **Key succession** (`shield/succession.py`): every claim
    pre-commits to the hash of the next PQ key, forming a
    verifiable chain. A burned or lost key rotates to the
@@ -269,7 +278,7 @@ a few thousand SHA-256 compressions per operation.
 
 ## Limits - stated plainly
 
-* **Status: research implementation (v0.5 prototype).** The
+* **Status: research implementation (v0.6 prototype).** The
   pure-Python cryptography is not constant-time; the package
   has been through several design revisions - not an audit -
   and it must not protect real funds. The current record
@@ -301,6 +310,24 @@ a few thousand SHA-256 compressions per operation.
   recorded in the proof and re-checked at consumption; and
   the registry's event log is hash-chained, with rebuild
   verifying the chain before replaying any of it.
+  The v0.6 revision closes the observer and binding gaps
+  that remained: the Core-backed chain observer no longer
+  assumes a transaction index - it probes the node's
+  index configuration, locates a transaction by its block
+  hash when no index exists, and raises a configuration
+  error rather than reporting a confirmed transaction
+  absent when neither an index nor a block hash is
+  available (RPC errors raise too, never becoming chain
+  facts); migration binding no longer assumes position -
+  observations expose the complete input and output sets,
+  the expected source must be among the inputs and the
+  expected destination among the outputs, and the
+  evidence records the matched values; and the event
+  log's wording is exact - the hash chain is
+  tamper-evident, and history is called authenticated
+  only when a checkpoint (head hash, event count, state
+  digest) retained outside the export is supplied to
+  rebuild, which fails closed on any mismatch.
 * This layer cannot change Bitcoin's consensus rules. Nothing
   here makes an on-chain spend quantum-resistant; spends are
   still ECDSA/Schnorr until Bitcoin adopts post-quantum outputs.

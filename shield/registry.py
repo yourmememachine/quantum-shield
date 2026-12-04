@@ -81,20 +81,37 @@ rejected outright, it never enters the registry). Then:
   stored, the standing claim is flagged, and neither silently
   replaces the other.
 
-**Authenticated history.** The registry's decisions are a
-deterministic function of its input history, and
-``rebuild`` replays that history from an export. An export
-is data, and data can be edited: a replayed history that
-was quietly rewritten would rebuild a different registry
-with no sign of the edit. The event log is therefore
-hash-chained, the way the signer journals in this package
-chain their entries: every event carries a sequence
-number, the hash of the previous event, and its own hash
-over both plus its content. ``export_state`` records the
-chain's head hash and event count alongside the log, and
-``rebuild`` verifies the whole chain - sequence, links,
-head - BEFORE replaying anything, rejecting a tampered,
-reordered, truncated or extended history outright.
+**Hash-chained, tamper-evident history.** The registry's
+decisions are a deterministic function of its input
+history, and ``rebuild`` replays that history from an
+export. An export is data, and data can be edited: a
+replayed history that was quietly rewritten would rebuild
+a different registry with no sign of the edit. The event
+log is therefore hash-chained and tamper-evident, the way
+the signer journals in this package chain their entries:
+every event carries a sequence number, the hash of the
+previous event, and its own hash over both plus its
+content. ``export_state`` records the chain's head hash
+and event count alongside the log, and ``rebuild``
+verifies the whole chain - sequence, links, head - BEFORE
+replaying anything, rejecting a tampered, reordered,
+truncated or extended history outright.
+
+Stated precisely, that chain is tamper-EVIDENT, not
+authenticated: it catches edits, swaps, deletions and
+insertions, but an editor willing to recompute the entire
+chain over a rewritten history produces an export whose
+internal chain verifies perfectly. Internal consistency
+cannot anchor itself. For an authenticated history, a
+deployment retains an **external checkpoint** -
+``event_checkpoint()`` emits the head hash, event count
+and state digest as a small record kept SEPARATELY from
+the export - and passes it to ``rebuild``: the rebuild
+then fails closed unless the exported history's head and
+count match the checkpoint, and the rebuilt state digest
+matches it too. The outside record is what catches the
+recomputing editor; without one, no authenticity is
+claimed.
 
 The registry is an evidence bookkeeper, not a consensus
 mechanism: it confers no spending rights (see the capability
@@ -133,7 +150,7 @@ class InvalidClaimError(ValueError):
     """Raised when a bundle fails validation or pinning."""
 
 
-# ---- event-log authentication ----
+# ---- event-log hash chain (tamper-evident) ----
 #
 # Each recorded event is chained to its predecessor:
 # event_hash = SHA256(domain || seq (8B BE) || prev_hash ||
@@ -183,8 +200,11 @@ def _verify_event_chain(events, expected_count=None,
     head/count that does not match the export's recorded
     values (a truncated or extended history). An event with
     no chain fields at all is rejected, not grandfathered:
-    an unauthenticated history is not a history rebuild
-    will replay."""
+    a history with no hash chain is not a history rebuild
+    will replay. This verification establishes internal
+    consistency (tamper-evidence) only; authenticity
+    against an editor who recomputes the whole chain
+    requires the external checkpoint ``rebuild`` accepts."""
     if expected_count is not None \
             and len(events) != expected_count:
         raise ValueError(
@@ -208,7 +228,7 @@ def _verify_event_chain(events, expected_count=None,
         if not isinstance(recorded, str):
             raise ValueError(
                 "event %d carries no chain hash: the history "
-                "is unauthenticated" % seq)
+                "is not hash-chained" % seq)
         expect = _compute_event_hash(seq, prev,
                                      _event_core(event))
         if recorded != expect:
@@ -222,6 +242,33 @@ def _verify_event_chain(events, expected_count=None,
             "recorded head: the history was truncated or "
             "extended")
     return prev
+
+
+def _verify_external_checkpoint(checkpoint, event_count,
+                                event_head) -> None:
+    """Fail closed unless an externally retained checkpoint
+    agrees with a history's head hash and event count. The
+    checkpoint lives OUTSIDE the export, so an editor who
+    rewrites the history and recomputes its internal chain
+    - head included - still cannot match a head that was
+    recorded elsewhere beforehand. Raises ValueError on any
+    mismatch or on a malformed checkpoint."""
+    if not isinstance(checkpoint, dict):
+        raise ValueError(
+            "external checkpoint is not a record: rebuild "
+            "cannot authenticate the history against it")
+    if checkpoint.get("event_count") != event_count:
+        raise ValueError(
+            "event log has %d events but the external "
+            "checkpoint records %r: the history was "
+            "truncated, extended or replaced"
+            % (event_count, checkpoint.get("event_count")))
+    if checkpoint.get("event_head") != event_head:
+        raise ValueError(
+            "event log head does not match the external "
+            "checkpoint's recorded head: the history was "
+            "rewritten (a recomputed internal chain does "
+            "not match a head retained outside the export)")
 
 
 class ClaimsRegistry:
@@ -386,7 +433,9 @@ class ClaimsRegistry:
                 "destination_script_pubkey":
                     o.destination_script_pubkey,
                 "destination_output_index":
-                    o.destination_output_index}
+                    o.destination_output_index,
+                "input_outpoints": list(o.input_outpoints),
+                "outputs": [list(out) for out in o.outputs]}
         return {"height": self._observer.current_height(),
                 "anchors": anchors}
 
@@ -573,18 +622,37 @@ class ClaimsRegistry:
             sort_keys=True).encode("utf-8")
         return hashlib.sha256(blob).hexdigest()
 
+    def event_checkpoint(self) -> dict:
+        """A small external-checkpoint record for the event
+        log: the chain's head hash, the event count, and the
+        registry's current state digest. A deployment
+        retains this record SEPARATELY from any export (a
+        different file, system, or medium) and passes it to
+        ``rebuild`` as ``checkpoint=``. Kept inside the
+        export it would anchor nothing - an editor rewriting
+        the export would rewrite it too; kept outside, it is
+        the anchor that catches a history whose internal
+        chain was recomputed after editing."""
+        return {"event_head": self._event_head,
+                "event_count": len(self._events),
+                "state_digest": self.state_digest()}
+
     def export_state(self) -> dict:
         """Export everything needed to rebuild this registry
         deterministically: its configuration, the
-        authenticated claim bundles in registration order
-        (with the anchor facts registration used), the
-        chain observations an observer-backed registry was
-        judged against, and the hash-chained event log with
-        its head hash and event count, so rebuild can
-        authenticate the history before replaying it. The
-        export contains only data the registry itself
-        verified - bundles were cryptographically validated
-        at registration, and rebuild re-validates them."""
+        cryptographically validated claim bundles in
+        registration order (with the anchor facts
+        registration used), the chain observations an
+        observer-backed registry was judged against, and the
+        hash-chained, tamper-evident event log with its head
+        hash and event count, so rebuild can verify the
+        chain before replaying it. (For authentication
+        against a recomputing editor, retain
+        ``event_checkpoint()`` outside the export and pass
+        it to rebuild.) The export contains only data the
+        registry itself verified - bundles were
+        cryptographically validated at registration, and
+        rebuild re-validates them."""
         entries = []
         for c in self._claims:
             if c["status"] == CONTESTED:
@@ -617,7 +685,11 @@ class ClaimsRegistry:
                         "destination_script_pubkey":
                             o.destination_script_pubkey,
                         "destination_output_index":
-                            o.destination_output_index}
+                            o.destination_output_index,
+                        "input_outpoints":
+                            list(o.input_outpoints),
+                        "outputs": [list(out)
+                                    for out in o.outputs]}
             observations = {"height": obs.current_height(),
                             "anchors": anchors}
         return {
@@ -630,10 +702,12 @@ class ClaimsRegistry:
             "events": self._events,
             "event_count": len(self._events),
             "event_head": self._event_head,
+            "event_checkpoint": self.event_checkpoint(),
         }
 
     @classmethod
-    def rebuild(cls, exported: dict, observer=None):
+    def rebuild(cls, exported: dict, observer=None,
+                checkpoint: dict = None):
         """Reconstruct a registry from ``export_state``
         output by replaying its recorded input history:
         every registration (each bundle re-validated
@@ -646,17 +720,29 @@ class ClaimsRegistry:
         suspension at a lower one - so the rebuilt
         registry's ``state_digest`` equals the original's.
 
-        The history is authenticated before it is replayed:
-        the event log's hash chain (sequence numbers,
-        prev-hash links, per-event content hashes, and the
-        export's recorded head hash and event count) is
-        verified end to end first, and a tampered,
-        reordered, truncated or extended history raises
-        ValueError without replaying a single event."""
+        The history's hash chain is verified before it is
+        replayed: sequence numbers, prev-hash links,
+        per-event content hashes, and the export's recorded
+        head hash and event count are checked end to end,
+        and a tampered, reordered, truncated or extended
+        history raises ValueError without replaying a single
+        event. That verification is tamper-evidence -
+        internal consistency - not authentication: an
+        editor who recomputes the whole chain over a
+        rewritten history passes it. Pass ``checkpoint`` -
+        an ``event_checkpoint()`` record retained OUTSIDE
+        the export - to authenticate: rebuild then fails
+        closed unless the exported history's head hash and
+        event count match the checkpoint, and the rebuilt
+        registry's state digest matches the checkpoint's."""
         from . import chain as _chain
         events = exported.get("events") or []
         _verify_event_chain(events, exported.get("event_count"),
                             exported.get("event_head"))
+        if checkpoint is not None:
+            _verify_external_checkpoint(
+                checkpoint, exported.get("event_count"),
+                exported.get("event_head"))
         if observer is None and any(
                 e.get("observer") for e in events):
             observer = _chain.StaticChainObserver(
@@ -684,6 +770,16 @@ class ClaimsRegistry:
                         current_height=event["current_height"])
             elif event["op"] == "update_depth":
                 registry.update_depth(event["current_height"])
+        if checkpoint is not None \
+                and checkpoint.get("state_digest") is not None \
+                and registry.state_digest() \
+                != checkpoint["state_digest"]:
+            raise ValueError(
+                "rebuilt state digest does not match the "
+                "external checkpoint's recorded digest: the "
+                "history, though internally consistent, is "
+                "not the history the checkpoint was taken "
+                "from")
         return registry
 
     # -- queries --

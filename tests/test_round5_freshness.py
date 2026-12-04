@@ -317,6 +317,9 @@ class _ScriptTransport:
             return chain.GENESIS_HASHES["mainnet"]
         if method == "getblockcount":
             return 110
+        if method == "getindexinfo":
+            return {"txindex": {"synced": True,
+                                "best_block_height": 110}}
         if method == "getrawtransaction":
             return self.tx if params[0] == "ctx" else None
         if method == "gettxout":

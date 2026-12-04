@@ -466,37 +466,130 @@ def issue_consensus_capability_proof(network, output_type,
         activation_height=int(activation_height))
 
 
+def _is_op_return_script(script_hex) -> bool:
+    """True when a script (hex) is an OP_RETURN output -
+    such an output carries data, never a payment, so it is
+    never a migration destination candidate."""
+    if not isinstance(script_hex, str):
+        return False
+    try:
+        raw = bytes.fromhex(script_hex)
+    except ValueError:
+        return False
+    return len(raw) >= 1 and raw[0] == 0x6A
+
+
+def _observed_shape(obs):
+    """The complete transaction shape from an observation:
+    every input outpoint, and every non-OP_RETURN output as
+    ``(index, script_pubkey_hex)``. Observations that only
+    carry the legacy single-value fields have their sets
+    synthesised from those fields, so matching behaves the
+    same either way."""
+    inputs = tuple(getattr(obs, "input_outpoints", ()) or ())
+    if not inputs and getattr(obs, "source_outpoint", None):
+        inputs = (obs.source_outpoint,)
+    outputs = []
+    for entry in (getattr(obs, "outputs", ()) or ()):
+        index, script = entry[0], entry[1]
+        if _is_op_return_script(script):
+            continue
+        outputs.append((int(index), script))
+    if not outputs \
+            and getattr(obs, "destination_script_pubkey", None) \
+            is not None:
+        outputs = [(obs.destination_output_index,
+                    obs.destination_script_pubkey)]
+    return inputs, tuple(outputs)
+
+
+def _match_migration_binding(obs, expected):
+    """Match an expectation against the COMPLETE observed
+    transaction shape. Returns the binding the evidence
+    will carry - the matched source outpoint and the
+    matched destination (script + index) - or None when
+    the expectation is not satisfied by the transaction
+    that was actually observed.
+
+    The expected source outpoint must be AMONG the observed
+    inputs (any position - a tracked UTXO spent as the
+    second or third input is still the migration's source).
+    The expected destination must be AMONG the observed
+    non-OP_RETURN outputs: when both a script and an index
+    are pinned, one output must satisfy both; when only a
+    script is pinned, the matched output is the one paying
+    to it (change to a different script earlier in the
+    output list does not matter); when only an index is
+    pinned, that output must exist. With no expectation,
+    the legacy single-value fields are carried as the
+    observer reported them (compatibility only - no binding
+    is established by position alone)."""
+    inputs, outputs = _observed_shape(obs)
+    expected = expected or {}
+    want_source = expected.get("source_outpoint")
+    want_script = expected.get("destination_script_pubkey")
+    want_index = expected.get("destination_output_index")
+    if want_source is not None:
+        if want_source not in inputs:
+            return None
+        source = want_source
+    else:
+        source = getattr(obs, "source_outpoint", None)
+    if want_script is None and want_index is None:
+        return {
+            "source_outpoint": source,
+            "destination_script_pubkey": getattr(
+                obs, "destination_script_pubkey", None),
+            "destination_output_index": getattr(
+                obs, "destination_output_index", None)}
+    matched = None
+    for index, script in outputs:
+        if want_index is not None and index != want_index:
+            continue
+        if want_script is not None and script != want_script:
+            continue
+        matched = (index, script)
+        break
+    if matched is None:
+        return None
+    return {"source_outpoint": source,
+            "destination_script_pubkey": matched[1],
+            "destination_output_index": matched[0]}
+
+
 def issue_confirmed_migration_transaction(observer, txid,
                                           required_depth,
                                           network=None,
-                                          expected=None):
+                                          expected=None,
+                                          block_hash=None):
     """Issue a ConfirmedMigrationTransaction from a chain
     observer's live observation of ``txid``: the transaction
     must be observed in a block at >= ``required_depth``,
     and when ``expected`` (a dict with any of
     ``source_outpoint``, ``destination_script_pubkey``,
-    ``destination_output_index``) is given, the observed
-    transaction's binding fields must match it. The
-    evidence's binding fields are read from the observation,
-    never from the caller. Returns None on any failure."""
-    obs = observer.anchor_observation(txid)
+    ``destination_output_index``) is given, the expectation
+    is matched against the observation's COMPLETE shape -
+    the source among all inputs, the destination among all
+    outputs (see ``_match_migration_binding``). The
+    evidence's binding fields record the MATCHED source and
+    destination, read from the observation, never merely
+    asserted by the caller and never assumed from position.
+    ``block_hash`` is forwarded to observers that need it
+    to locate the transaction (a Core node with no
+    transaction index). Returns None on any failure."""
+    if block_hash is not None:
+        obs = observer.anchor_observation(txid,
+                                          block_hash=block_hash)
+    else:
+        obs = observer.anchor_observation(txid)
     if obs is None:
         return None
     depth = observer.current_height() - obs.block_height + 1
     if depth < int(required_depth):
         return None
-    observed_binding = {
-        "source_outpoint": getattr(obs, "source_outpoint", None),
-        "destination_script_pubkey": getattr(
-            obs, "destination_script_pubkey", None),
-        "destination_output_index": getattr(
-            obs, "destination_output_index", None),
-    }
-    if expected:
-        for name, want in expected.items():
-            if want is not None \
-                    and observed_binding.get(name) != want:
-                return None
+    observed_binding = _match_migration_binding(obs, expected)
+    if observed_binding is None:
+        return None
     from . import chain
     effective_network = network or getattr(observer, "network",
                                            None)

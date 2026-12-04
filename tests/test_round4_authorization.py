@@ -654,6 +654,9 @@ class _FakeTransport:
             return self.genesis
         if method == "getblockcount":
             return self.height
+        if method == "getindexinfo":
+            return {"txindex": {"synced": True,
+                                "best_block_height": self.height}}
         if method == "getrawtransaction":
             return self.txs.get(params[0])
         if method == "gettxout":

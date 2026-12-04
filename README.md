@@ -1,0 +1,164 @@
+# quantum-shield
+
+A post-quantum protection layer for Bitcoin: WOTS+ hash-based
+signatures, a local quantum-exposure scanner for addresses, on-chain
+ownership commitments, and a vault policy engine.
+
+Pure Python 3.12 standard library. No dependencies, no network
+access, no real keys, nothing is ever broadcast.
+
+## Honest scope - read this first
+
+This layer **cannot change Bitcoin's protocol**, and it **cannot
+rescue coins whose public keys are already exposed** if a
+cryptographically relevant quantum computer (CRQC) arrives
+suddenly: once Shor's algorithm can recover a private key from an
+exposed public key, moving the coins is a race the defender is not
+guaranteed to win.
+
+What this layer DOES deliver:
+
+1. **Keeps coins in the quantum-safest form Bitcoin allows today** -
+   fresh, never-reused, hash-protected outputs (scanner + policy
+   engine below).
+2. **Post-quantum-signed ownership commitments anchored on-chain
+   NOW**, while ECDSA is still safe, so the rightful owner's claim
+   is timestamped and provable even after ECDSA falls.
+3. **An emergency migration plan** ready to execute if a quantum
+   break is announced.
+4. **Readiness for proposed PQ address types** - for example
+   BIP-360's P2QRH (pay-to-quantum-resistant-hash). BIP-360 is a
+   *proposal*, not a mainnet feature; nothing here pretends
+   otherwise.
+
+The security claim, stated exactly: **hash-based signatures reduce
+to SHA-256 preimage resistance; Grover's algorithm only halves that
+to ~128-bit security, which is beyond any projected quantum
+reach.** That - not the word "unbreakable" - is the guarantee.
+The full threat model is in [SHIELD.md](SHIELD.md).
+
+## Components
+
+| Module | What it does |
+|---|---|
+| `shield/wots.py` | WOTS+ one-time signatures (SHA-256, RFC 8391 parameters: n=32, w=16, len=67) |
+| `shield/stateful.py` | Stateful key ring: a key index can never sign twice (persisted state, fail-closed) |
+| `shield/scanner.py` | Local quantum-exposure classification of addresses / scripts / descriptors |
+| `shield/commitment.py` | OP_RETURN commitment payloads, unsigned tx templates, PQ ownership proofs |
+| `shield/succession.py` | Pre-committed key succession: each commitment commits to the next PQ key's hash, so a burned/lost key rotates without reuse |
+| `shield/policy.py` | Protection plans + emergency migration plan structure |
+
+See also: [SHIELD.md](SHIELD.md) (threat model and limits),
+[BTC_INTEGRATION.md](BTC_INTEGRATION.md) (how the classes and the
+OP_RETURN anchor map to Bitcoin Core's own code, checked against
+the Core source tree), and [NOVELTY.md](NOVELTY.md) (what already
+exists - BIP-360, Yellowpages, commit/reveal proposals, QRL - and
+what is actually new here, stated precisely).
+
+## How to use it
+
+### 1. WOTS+ signatures (always through the stateful ring)
+
+```python
+import os
+from shield.stateful import OneTimeKeyRing
+from shield import wots
+
+ring = OneTimeKeyRing("keyring-state.json", master_seed=os.urandom(32))
+sig, pub_key, pub_seed = ring.sign(0, b"my message")
+assert wots.verify(b"my message", sig, pub_key, pub_seed)
+ring.sign(0, b"another message")   # raises KeyReuseError - always
+```
+
+Raw `wots.sign()` exists for tests and verification tooling; real
+signing must go through the ring. Reusing a WOTS+ key destroys its
+security - see SHIELD.md.
+
+### 2. Scan addresses for quantum exposure
+
+```python
+from shield.scanner import scan_many, classify_address
+
+for result in scan_many(["1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+                         "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2"
+                         "e72q4k9hcz7vqzk5jj0"]):
+    print(result["address"], result["class"], result["rating"])
+    print("   ", result["action"])
+```
+
+Classification is local string/script arithmetic only. Where the
+answer needs chain data (has this address been spent from before?
+what script hides inside a P2SH hash?) the scanner says UNKNOWN
+rather than guessing. Supply `script_hex=` or `descriptor=` to
+`classify_address` for a definitive answer when you have them.
+
+### 3. Anchor a PQ ownership commitment
+
+```python
+from shield import commitment as cm
+from shield import wots
+
+payload = cm.build_payload(
+    pq_pubkey_hash=wots.public_key_hash(pub_key),
+    address="bc1q...", timestamp=1764806400, nonce=os.urandom(16))
+anchor_hash = cm.commitment_hash(payload)          # SHA256d
+tx_hex = cm.build_unsigned_tx(
+    inputs=[{"txid": "<funding txid>", "vout": 0}],
+    commit_hash=anchor_hash,
+    change_address="<your change address>", change_value=99000)
+# tx_hex is an UNSIGNED TEMPLATE. Fund/sign/broadcast it with your
+# own wallet. Keep `payload` backed up off-chain: the on-chain hash
+# is useless without it.
+```
+
+Later, prove ownership (even in a world where ECDSA is broken):
+
+```python
+sig, pk, ps = cm.sign_commitment(payload, ring, index=1)
+assert cm.verify_commitment_proof(payload, sig, pk, ps)
+```
+
+Payload format, byte by byte, is documented at the top of
+`shield/commitment.py`. The OP_RETURN output carries only the
+32-byte commitment hash (with a 4-byte `QS` + version prefix).
+
+### 4. Get a protection plan
+
+```python
+from shield.policy import protection_plan, render_plan
+
+results = scan_many([...])           # scanner output
+for r in results:                    # add what only you can know
+    r["spent_from"] = False          # chain/wallet knowledge
+    r["has_pq_commitment"] = False
+plan = protection_plan(results)
+print(render_plan(plan))
+```
+
+The plan says which outputs are safe where they are, which must be
+swept to fresh hash-protected addresses and why, and includes the
+standing rules (never reuse, the spend-window warning) and the
+emergency migration plan structure.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests    # 60 tests
+python3 benchmark.py                     # WOTS+ timing
+```
+
+The transaction-builder test uses a documented throwaway test key
+(the integer 1, whose public key is the secp256k1 generator point)
+to derive a testnet address locally. It signs nothing for the
+network and broadcasts nothing. **Never send funds to any key that
+appears in source code or documentation.**
+
+## Layout
+
+```
+shield/          the package (wots, stateful, encoding, scanner,
+                 commitment, policy)
+tests/           unittest suite
+benchmark.py     WOTS+ keygen/sign/verify timing
+SHIELD.md        threat model, design, measured numbers, limits
+```

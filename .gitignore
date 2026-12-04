@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+# Key material and one-time-key state must never be committed:
+*keyring*state*.json
+*ring-state*.json
+*.qs-state.json
+seeds/
+*.seed

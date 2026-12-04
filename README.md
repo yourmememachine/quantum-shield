@@ -8,7 +8,7 @@ a claims registry, and a vault policy / migration engine.
 Pure Python 3.12 standard library. No dependencies, no network
 access, no real keys, nothing is ever broadcast.
 
-> **Status: research implementation - v0.6 prototype.**
+> **Status: research implementation - v0.7 prototype.**
 > This is not a production release. Earlier revisions had
 > real defects - an attestation that proved nothing about
 > control, a registry that could destroy its own standing
@@ -32,7 +32,17 @@ access, no real keys, nothing is ever broadcast.
 > hash chain alone is only tamper-evident - an editor
 > who recomputes the whole chain defeats internal
 > verification, and only a checkpoint retained outside
-> the export catches that. The
+> the export catches that. The v0.6 revision also had
+> two error-semantics defects of its own: the Core
+> observer's transport helper swallowed RPC failures
+> into "no answer", and an unknown chain tip quietly
+> became height 0 - from which an inclusion height,
+> and so a confirmation depth, could be fabricated
+> during exactly the kind of transient node failure
+> the observer exists to survive; and registry rebuild
+> accepted a live observer it could not feed recorded
+> snapshots to, silently judging history against
+> today's chain. The
 > current design closes those defects; the design history
 > is written into the module docstrings and
 > [SHIELD.md](SHIELD.md).
@@ -201,7 +211,7 @@ emergency migration plan structure.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests    # 268 tests
+python3 -m unittest discover -s tests    # 283 tests
 python3 benchmark.py                     # WOTS+ timing
 ```
 

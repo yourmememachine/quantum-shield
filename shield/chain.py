@@ -71,7 +71,9 @@ class CoreRPCError(Exception):
     """The Bitcoin Core transport reported an RPC error (or
     returned a malformed result) during a lookup. An RPC
     error is not a chain fact and is never converted into
-    one - in particular, never into "transaction absent"."""
+    one - in particular, never into "transaction absent",
+    never into a spent outpoint, and never into a block
+    height."""
 
 # Genesis block hashes (display order), from Bitcoin Core's
 # chain parameters (src/kernel/chainparams.cpp). Public
@@ -357,6 +359,26 @@ class CoreObserver:
       None for that case: a configuration-caused miss must
       never look like a genuinely absent transaction.
 
+    **Errors are never chain facts.** Every chain-fact
+    lookup runs on a strict transport path: a transport
+    exception or a malformed result raises
+    :class:`CoreRPCError`, and no failure is ever converted
+    into a plausible-looking fact. ``current_height`` in
+    particular never substitutes a default for an unknown
+    tip: every confirmation depth in this package is
+    computed from the tip and an inclusion height, so a
+    fabricated tip fabricates depths - the failure mode
+    this contract exists to exclude is a failed
+    ``getblockcount`` quietly becoming height 0, from
+    which an inclusion height (tip - confirmations + 1)
+    is then derived and a claim can appear to satisfy a
+    depth threshold it has not met. The only None results
+    are genuine absences the node itself reports in that
+    form: ``getrawtransaction`` returning null for an
+    unknown transaction, and ``gettxout`` returning null
+    for a spent or unknown outpoint. A transport EXCEPTION
+    on ``gettxout`` raises - it is not a spent verdict.
+
     There is deliberately no block-scanning discovery path:
     the primitives this observer is built on cannot locate
     an unknown transaction's block without an index, and
@@ -388,7 +410,8 @@ class CoreObserver:
         self._block_hash_hints = dict(block_hash_hints or {})
         self._txindex = None        # probed lazily, then cached
         genesis = self._call("getblockhash", [0])
-        if genesis != GENESIS_HASHES[network]:
+        if not isinstance(genesis, str) \
+                or genesis != GENESIS_HASHES[network]:
             raise ValueError(
                 "node genesis block %r does not match network "
                 "%r (%s): refusing to observe the wrong chain"
@@ -428,10 +451,35 @@ class CoreObserver:
 
     # -- transport --
     def _call(self, method, params):
+        """One strict JSON-RPC round trip for a chain-fact
+        lookup. A transport exception becomes CoreRPCError:
+        an RPC failure is not a chain fact and is never
+        converted into one. The result is returned exactly
+        as the node reported it; each caller validates its
+        shape, and None is honoured as an answer only where
+        the method itself reports absence that way
+        (``getrawtransaction`` for an unknown transaction,
+        ``gettxout`` for a spent or unknown outpoint)."""
         try:
             return self._rpc(method, params)
-        except Exception:
-            return None
+        except Exception as exc:
+            raise CoreRPCError(
+                "%s reported an RPC error: %s"
+                % (method, exc)) from exc
+
+    @staticmethod
+    def _confirmations(tx, txid):
+        """A transaction result's confirmation count,
+        validated: a missing count means the transaction is
+        not in a block (0); a malformed one is an RPC-layer
+        failure, not a number to compute depths from."""
+        raw = tx.get("confirmations", 0)
+        if isinstance(raw, bool) or not isinstance(raw, int) \
+                or raw < 0:
+            raise CoreRPCError(
+                "getrawtransaction(%s) returned a malformed "
+                "confirmation count: %r" % (txid, raw))
+        return raw
 
     def _resolve_block_hash(self, txid, block_hash):
         if block_hash is not None:
@@ -443,9 +491,10 @@ class CoreObserver:
         contract: txindex -> plain lookup; no txindex ->
         block-hash lookup; neither -> ObserverConfiguration
         Error. A transport-raised RPC error becomes
-        CoreRPCError. Returns the transaction dict, or None
-        only when the node genuinely reports no such
-        transaction in the searched scope."""
+        CoreRPCError (via the strict ``_call`` path).
+        Returns the transaction dict, or None only when the
+        node genuinely reports no such transaction in the
+        searched scope."""
         hint = self._resolve_block_hash(txid, block_hash)
         if self.txindex_available():
             params = [txid, True] + ([hint] if hint else [])
@@ -460,12 +509,7 @@ class CoreObserver:
                 "confirmed transaction. Supply the block "
                 "hash (per-call argument or block-hash hint) "
                 "or run the node with -txindex" % (txid,))
-        try:
-            tx = self._rpc("getrawtransaction", params)
-        except Exception as exc:
-            raise CoreRPCError(
-                "getrawtransaction(%s) reported an RPC error: "
-                "%s" % (txid, exc)) from exc
+        tx = self._call("getrawtransaction", params)
         if tx is None:
             return None
         if not isinstance(tx, dict):
@@ -476,8 +520,21 @@ class CoreObserver:
 
     # -- observer protocol --
     def current_height(self) -> int:
+        """The node's current tip height. Raises
+        CoreRPCError when the lookup fails or the result is
+        not a non-negative integer: the tip is never
+        defaulted, because confirmation depths - and the
+        inclusion heights derived as tip - confirmations
+        + 1 - are computed from it. An unknown tip reported
+        as 0 would fabricate a historical inclusion height
+        and can overstate a claim's depth."""
         height = self._call("getblockcount", [])
-        return int(height) if height is not None else 0
+        if isinstance(height, bool) \
+                or not isinstance(height, int) or height < 0:
+            raise CoreRPCError(
+                "getblockcount returned a malformed height: "
+                "%r" % (height,))
+        return height
 
     def anchor_observation(self, txid: str, block_hash: str = None):
         from .commitment import parse_op_return_script
@@ -501,7 +558,7 @@ class CoreObserver:
                 destination_index = i
         if anchor is None:
             return None
-        confirmations = int(tx.get("confirmations", 0))
+        confirmations = self._confirmations(tx, txid)
         if confirmations < 1:
             return None
         height = self.current_height() - confirmations + 1
@@ -523,8 +580,16 @@ class CoreObserver:
         tx = self._raw_tx(txid, block_hash)
         if tx is None or "blockhash" not in tx:
             return None
+        # Strict path: a gettxout transport exception
+        # raises CoreRPCError via _call. Only the node's
+        # own null answer means "spent or unknown" - an
+        # exception must never be read as a spent verdict.
         unspent = self._call("gettxout", [txid, int(vout), True])
-        confirmations = int(tx.get("confirmations", 0))
+        if unspent is not None and not isinstance(unspent, dict):
+            raise CoreRPCError(
+                "gettxout(%s, %d) returned a malformed "
+                "result: %r" % (txid, int(vout), unspent))
+        confirmations = self._confirmations(tx, txid)
         height = None
         if confirmations >= 1:
             height = self.current_height() - confirmations + 1

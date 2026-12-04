@@ -734,7 +734,27 @@ class ClaimsRegistry:
         the export - to authenticate: rebuild then fails
         closed unless the exported history's head hash and
         event count match the checkpoint, and the rebuilt
-        registry's state digest matches the checkpoint's."""
+        registry's state digest matches the checkpoint's.
+
+        **Rebuild is historical replay, and only that.**
+        Each step is judged against the observer snapshot
+        recorded in its event - never against today's
+        chain. The modes are not interchangeable: judging
+        the recorded history against current facts can
+        change history-dependent outcomes (a claim promoted
+        at one height and suspended by a reorg at a lower
+        one must settle exactly as it did at the time), so
+        a live observer is never silently mixed into a
+        replay. ``observer`` may be omitted (a snapshot
+        observer is constructed from the export) or
+        supplied as an object with ``load_facts`` to
+        receive the recorded snapshots; any other supplied
+        observer raises ValueError naming the two modes.
+        Checking the recorded claims against the CURRENT
+        chain - live revalidation - is a different
+        operation, and rebuild does not perform it: build
+        a fresh registry against a live observer and
+        register or refresh the claims there."""
         from . import chain as _chain
         events = exported.get("events") or []
         _verify_event_chain(events, exported.get("event_count"),
@@ -743,6 +763,22 @@ class ClaimsRegistry:
             _verify_external_checkpoint(
                 checkpoint, exported.get("event_count"),
                 exported.get("event_head"))
+        if observer is not None \
+                and not hasattr(observer, "load_facts"):
+            raise ValueError(
+                "rebuild performs historical replay from "
+                "the observer snapshots recorded in the "
+                "export; the supplied observer cannot load "
+                "recorded snapshots (it has no load_facts), "
+                "so it would judge the history against "
+                "today's chain facts instead - live "
+                "revalidation, a different operation that "
+                "can change history-dependent outcomes and "
+                "does not reproduce historical state. Pass "
+                "no observer, or an observer with "
+                "load_facts, to rebuild; use a fresh "
+                "registry against a live observer for live "
+                "revalidation")
         if observer is None and any(
                 e.get("observer") for e in events):
             observer = _chain.StaticChainObserver(

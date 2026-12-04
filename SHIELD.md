@@ -278,7 +278,7 @@ a few thousand SHA-256 compressions per operation.
 
 ## Limits - stated plainly
 
-* **Status: research implementation (v0.6 prototype).** The
+* **Status: research implementation (v0.7 prototype).** The
   pure-Python cryptography is not constant-time; the package
   has been through several design revisions - not an audit -
   and it must not protect real funds. The current record
@@ -328,6 +328,21 @@ a few thousand SHA-256 compressions per operation.
   only when a checkpoint (head hash, event count, state
   digest) retained outside the export is supplied to
   rebuild, which fails closed on any mismatch.
+  The v0.7 revision closes the error-semantics defects
+  that remained: every chain-fact call in the Core-backed
+  observer is strict - a transport exception or a
+  malformed result raises instead of becoming a chain
+  fact, and the chain tip is never defaulted, so a failed
+  height lookup can no longer fabricate an inclusion
+  height (tip - confirmations + 1) and overstate a
+  claim's depth; a gettxout exception is not a spent
+  verdict either - only the node's own null answer is.
+  And registry rebuild's modes are explicit: rebuild is
+  historical replay from the recorded observer
+  snapshots only, and a supplied observer that cannot
+  load those snapshots is rejected with an error naming
+  the two modes, rather than silently judging the
+  recorded history against today's chain facts.
 * This layer cannot change Bitcoin's consensus rules. Nothing
   here makes an on-chain spend quantum-resistant; spends are
   still ECDSA/Schnorr until Bitcoin adopts post-quantum outputs.

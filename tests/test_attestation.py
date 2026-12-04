@@ -63,7 +63,7 @@ class TestAttestation(unittest.TestCase):
         self.assertFalse(att.verify_attestation(bad2))
 
     def test_false_registration_attack_fails(self):
-        """The round-1 attack: someone who does NOT hold the
+        """The original attack: someone who does NOT hold the
         legacy key builds a claim on this address with their own
         PQ key. The PQ half verifies; the legacy half cannot.
         The claim must fail validation."""

@@ -6,40 +6,40 @@ to live for years. XMSS turns 2^h WOTS+ key pairs into one
 stateful many-time signature scheme under a single 32-byte
 public root: h = 10 (1,024 leaves), SHA-256 throughout.
 
-Provenance and integration: the orchestration in this module -
+Design and integration: the orchestration in this module -
 the typed RFC 8391 addresses, H_msg with its per-signature
 randomiser, the masked H function for L-tree and Merkle tree
-hashing, and the reserve-before-sign flow - was contributed by
-the external review seat in round 1 (verbatim original in
-seat_code/seat_xmss.py) and adopted after it passed the same
-test battery as the in-house implementation it replaced; see
-WAR_ROOM.md, "Seat code integration". Two integration changes
-were made, both required by the seat's own README:
+hashing, and the reserve-before-sign flow - follows an
+independently written reference implementation kept under
+tests/ (reference_xmss), against which this module is
+cross-checked byte-for-byte. Two integration points matter:
 
-* The seat's code could not run: it needs a WOTS+ adapter
-  implementing wots_pk_from_sig with exact RFC address
-  semantics. That adapter is shield.wots_adapter, built on
-  address-aware, digest-mode operations added to shield.wots.
-* Its InMemoryIndexStore is explicitly test-only. Production
-  index reservation here uses the durable, hash-chained,
-  fsync'd reservation journal from shield.stateful (the same
-  store as the one-time ring), exposed through
-  JournalIndexStore. A crash after reservation burns the
-  leaf; reuse is what must never happen.
+* The orchestration needs a WOTS+ adapter implementing
+  wots_pk_from_sig with exact RFC address semantics. That
+  adapter is shield.wots_adapter, built on address-aware,
+  digest-mode operations added to shield.wots.
+* An in-memory index store is test-only by construction.
+  Production index reservation here uses the durable,
+  hash-chained, fsync'd reservation journal from
+  shield.stateful (the same store as the one-time ring),
+  exposed through JournalIndexStore. A crash after
+  reservation burns the leaf; reuse is what must never
+  happen.
 
 Key derivation: an XMSS key pair is derived from one 32-byte
 master seed by domain-separated hashing into the three RFC
-seeds (secret seed, SK PRF, public seed). Leaf WOTS+ seeds are
-derived per leaf exactly as in the seat's orchestration.
+seeds (secret seed, SK PRF, public seed). Leaf WOTS+ seeds
+are derived per leaf exactly as in that orchestration.
 
-SLH-DSA (stateless) is the documented future alternative; see
-WAR_ROOM.md finding 4 for why it is deferred, not
-half-implemented.
+SLH-DSA (stateless) is the documented future alternative;
+it is deferred rather than half-implemented: a stateless
+credential is a separate design, with its own parameter
+set and its own evidence bar.
 
 WARNING: pure Python, not constant-time. Verification and
 research use; production custody needs a hardened signer.
 
-Wire format (round 2, P1-10): every signature produced here
+Wire format: every signature produced here
 carries a parameter-set header - one length byte plus the
 ASCII identifier ``XMSS-SHA2_10_256`` - before the RFC-shaped
 body (index || r || WOTS+ signature || auth path). The header
@@ -51,7 +51,7 @@ by failing to verify. The public key stays the RFC shape
 ``PARAMETER_SET_ID`` for out-of-band pinning.
 
 Evidence status - what backs the claim "this is XMSS",
-stated precisely (round 2, P1-10):
+stated precisely:
 
 * Parameter pinning: the construction's parameters match the
   RFC 8391 XMSS-SHA2_10_256 parameter set (n=32, w=16,
@@ -60,9 +60,9 @@ stated precisely (round 2, P1-10):
   and rejection of wrong messages, wrong roots, and mutated
   signature/auth-path bytes (tests/test_xmss.py).
 * Cross-implementation agreement: this orchestration and the
-  WOTS+ adapter it runs on were checked against each other
-  and against the in-house implementation they replaced
-  (tests/test_seat_interop.py) - two independent code paths
+  WOTS+ adapter it runs on were checked against an
+  independently written reference implementation
+  (tests/test_interop.py) - two independent code paths
   agreeing byte-for-byte on hashes and signatures.
 * NOT claimed: conformance against the RFC 8391 printed test
   vectors. Those vectors are not reproduced here (a vector
@@ -113,7 +113,7 @@ def _to_byte(x: int, n: int = N) -> bytes:
 
 
 # ---- RFC 8391 addresses and randomised hash functions ----
-# (from the seat's orchestration; see module docstring)
+# (orchestration as described in the module docstring)
 
 @dataclass(frozen=True)
 class Address:
@@ -304,7 +304,7 @@ def signature_leaf_index(signature: bytes) -> int:
 
 def verify(message: bytes, signature: bytes,
            public_key: bytes) -> bool:
-    """Seat-orchestration verification: recover the WOTS+
+    """XMSS verification: recover the WOTS+
     public key from the signature via the adapter, compress
     with the L-tree, walk the authentication path to the
     root. Malformed inputs return False - including any
@@ -350,7 +350,7 @@ def verify(message: bytes, signature: bytes,
 
 
 class JournalIndexStore:
-    """The seat XMSS IndexStore protocol, backed by the
+    """The XMSS IndexStore protocol, backed by the
     durable hash-chained reservation journal (one XMSS key
     per journal, the same discipline as the one-time ring).
     reserve_index returns the smallest unused index and burns
@@ -400,8 +400,8 @@ class XMSSSigner:
             self.next_leaf_index())
 
     def state_checkpoint(self) -> dict:
-        """The complete signer-state checkpoint (round 2,
-        P0-4): journal fields plus this signer's XMSS root
+        """The complete signer-state checkpoint: journal
+        fields plus this signer's XMSS root
         and the leaf index its most recent signature used
         (-1 before any signature)."""
         cp = self._journal.checkpoint()

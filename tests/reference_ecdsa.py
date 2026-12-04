@@ -1,3 +1,5 @@
+# Independent reference implementation, kept for the
+# cross-implementation interop tests in tests/test_interop.py.
 """Pure-Python secp256k1 + Bitcoin compact signed-message signatures.
 
 Security invariants: private scalars are range-checked; RFC6979 nonce generation is

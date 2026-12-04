@@ -26,7 +26,7 @@ __all__ = ["protection_plan", "render_plan",
            "MIGRATING", "MIGRATED", "CONFLICT", "FAILED"]
 
 
-# ---- capability boundary (WAR_ROOM.md finding 6) ----
+# ---- capability boundary ----
 #
 # Two capabilities are never blurred in any plan or report this
 # module produces:
@@ -38,8 +38,8 @@ __all__ = ["protection_plan", "render_plan",
 #     PQ output type. False today; becomes true only if/when a
 #     PQ output activates (e.g. a BIP-360-class soft fork).
 #
-# Round 2, P0-3: this boundary used to be a boolean parameter,
-# which meant any caller could simply assert it. It is now an
+# This boundary used to be a boolean parameter, which meant
+# any caller could simply assert it. It is now an
 # evidence object (shield.evidence.ConsensusCapabilityProof)
 # that only a consensus-capability check can mint - and the
 # activation table below is EMPTY, so no such proof can be
@@ -83,7 +83,7 @@ def capability_status(capability_proof=None) -> dict:
     a ConsensusCapabilityProof the answer is PQ-COMMITTED /
     pq_spendable False - always. A non-proof argument is a
     programming error and raises: silently treating True as
-    spendable was the round-2 defect."""
+    spendable was the earlier defect."""
     if capability_proof is not None and not isinstance(
             capability_proof, ev.ConsensusCapabilityProof):
         raise TypeError(
@@ -113,7 +113,7 @@ def capability_status(capability_proof=None) -> dict:
     }
 
 
-# ---- migration state machine (WAR_ROOM.md finding 6) ----
+# ---- migration state machine ----
 
 UNASSESSED = "UNASSESSED"
 ASSESSED = "ASSESSED"
@@ -132,7 +132,7 @@ class TransitionError(Exception):
 
 class MigrationTracker:
     """Per-output migration lifecycle whose transitions take
-    EVIDENCE, not booleans (round 2, P0-3):
+    EVIDENCE, not booleans:
 
     UNASSESSED --assess(scanner result)--> ASSESSED
     ASSESSED   --attest(VerifiedAttestation)--> ATTESTED

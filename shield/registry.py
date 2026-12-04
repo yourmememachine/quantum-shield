@@ -1,6 +1,5 @@
 """Claims registry - deterministic conflict resolution for
-Attestation v2 claims (WAR_ROOM.md finding 3; round-3
-revisions per round 2 findings P0-1, P0-2, P1-6, P1-8).
+Attestation v2 claims.
 
 A registry answers one question: for a given Bitcoin output
 (identified by its network-scoped claim reference,
@@ -17,7 +16,7 @@ confirmation depth) -> ACTIVE (depth reached) -> SUPERSEDED
 suspends an ACTIVE claim back through SUSPENDED until depth
 is restored. A claim that cannot take over is CONTESTED.
 
-**Staged succession (round 2, P0-1).** A successor NEVER
+**Staged succession.** A successor NEVER
 supersedes the standing claim at registration time. The old
 registry did exactly that, and a reorg that un-confirmed the
 successor then left NO standing claim at all - the registry
@@ -32,7 +31,7 @@ threshold, the predecessor is restored as standing and the
 successor returns to pending. At every height, exactly the
 best-confirmed authorised claim stands.
 
-**Depth is policy, not claimant input (round 2, P0-2).**
+**Depth is policy, not claimant input.**
 The registry is configured with a positive minimum
 confirmation depth. A record may request MORE depth than
 policy; it can never obtain LESS - the effective requirement
@@ -47,7 +46,7 @@ the claimant passes in. (Observer-less operation remains
 for trusted local use, where the caller IS the chain source;
 the security path is the observer.)
 
-**Pinning (round 2, P1-6/P1-8).** The registry is pinned to
+**Pinning.** The registry is pinned to
 one network and an explicit, versioned set of accepted PQ
 algorithms, both from local configuration. A bundle from
 another network, or naming a suite outside the accepted set,
@@ -190,7 +189,7 @@ class ClaimsRegistry:
         else:
             # A staged successor: PENDING until promotion,
             # whatever its depth - promotion is a separate,
-            # atomic step (P0-1).
+            # atomic step.
             claim["status"] = PENDING
 
     def _find(self, reference, anchor):
@@ -322,7 +321,7 @@ class ClaimsRegistry:
         via_succession = new_pq == old_record["succession_ref"]
         same_identity = new_pq == old_record["pq_key_hash"]
         if via_succession or same_identity:
-            # Staged (P0-1): the successor waits for its OWN
+            # Staged: the successor waits for its OWN
             # depth; the standing claim keeps standing until
             # promotion settles.
             claim["succeeds"] = standing["anchor"]

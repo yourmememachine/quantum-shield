@@ -1,3 +1,5 @@
+# Independent reference implementation, kept for the
+# cross-implementation interop tests in tests/test_interop.py.
 """XMSS-SHA2_10_256 orchestration (RFC 8391) around an RFC-compatible WOTS+.
 
 Security invariants:

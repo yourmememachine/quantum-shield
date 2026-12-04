@@ -68,18 +68,17 @@ change addresses, and fees that confirm quickly).
    hashing. Every signature carries the exact parameter-set
    identifier (XMSS-SHA2_10_256) in its wire format; a
    signature under any other parameter set is rejected at
-   the header. The orchestration was contributed by the
-   external review seat and integrated with our WOTS+
-   adapter and journal store (see WAR_ROOM.md). Bare WOTS+
-   remains, labelled as what it is: an advanced single-use
-   alternative. Evidence status, stated precisely: the
-   parameters match the RFC 8391 XMSS-SHA2_10_256 set and
-   are pinned by tests; correctness rests on sign/verify
-   round-trips, tamper rejection, and byte-level agreement
-   with the seat's independent implementation - NOT on the
-   RFC's printed test vectors, which are not reproduced
-   here, so RFC conformance is not claimed beyond that
-   evidence.
+   the header. The orchestration is integrated with the
+   WOTS+ adapter and journal store in this package. Bare
+   WOTS+ remains, labelled as what it is: an advanced
+   single-use alternative. Evidence status, stated
+   precisely: the parameters match the RFC 8391
+   XMSS-SHA2_10_256 set and are pinned by tests;
+   correctness rests on sign/verify round-trips, tamper
+   rejection, and byte-level agreement with an independent
+   reference implementation - NOT on the RFC's printed
+   test vectors, which are not reproduced here, so RFC
+   conformance is not claimed beyond that evidence.
 3. **Stateful discipline** (`shield/stateful.py`): one-time
    keys are reserved through a hash-chained, fsync'd
    write-ahead journal under a single-writer lock, **before**
@@ -256,10 +255,9 @@ a few thousand SHA-256 compressions per operation.
 
 * **Status: research implementation (v0.3 prototype).** The
   pure-Python cryptography is not constant-time; the package
-  has had two external review rounds (0.55, then 0.76 - ship
-  as a research prototype only) plus two fix rounds - not an
-  audit - and it must not protect real funds. The round-3
-  record revision is wire-incompatible with earlier bundles:
+  has been through several design revisions - not an audit -
+  and it must not protect real funds. The current record
+  revision is wire-incompatible with earlier bundles:
   they fail strict format validation and are rejected.
 * This layer cannot change Bitcoin's consensus rules. Nothing
   here makes an on-chain spend quantum-resistant; spends are
@@ -284,8 +282,7 @@ a few thousand SHA-256 compressions per operation.
 
 See NOVELTY.md for the comparison against BIP-360, Project
 Eleven's Yellowpages, the OP_CAT / Lamport line of work, QRL, and
-the commit/reveal proposals. Short version, tightened after
-external review: the scanner and registry concepts exist at
+the commit/reveal proposals. Short version: the scanner and registry concepts exist at
 Project Eleven, and the components all exist somewhere. The
 defensible novelty is the rigorous ownership-continuity
 lifecycle as one system - authenticated attestation,

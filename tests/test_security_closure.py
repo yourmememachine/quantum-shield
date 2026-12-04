@@ -1,11 +1,10 @@
-"""Round-3 security closure regression tests (WAR_ROOM.md
-round 2 findings): staged succession (P0-1), policy-owned
-confirmation depth + chain observer (P0-2), complete
-signer-state checkpoint + prefix-strict anchor checks
-(P0-4), verifier levels (P1-5), network scoping (P1-6),
-UTXO-level attestation (P1-7), registry suite pinning
-(P1-8), strict format validation (P1-9), XMSS wire format
-(P1-10). Evidence-object tests live in test_policy_states.
+"""Security-closure regression tests: staged succession,
+policy-owned confirmation depth + chain observer, complete
+signer-state checkpoint + prefix-strict anchor checks,
+verifier levels, network scoping, UTXO-level attestation,
+registry suite pinning, strict format validation, XMSS
+wire format. Evidence-object tests live in
+test_policy_states.
 """
 import copy
 import hashlib
@@ -82,7 +81,7 @@ def succession_pair(tmp):
 
 
 class TestStagedSuccession(unittest.TestCase):
-    """P0-1: a successor must not supersede the standing
+    """A successor must not supersede the standing
     claim before its OWN depth confirms; a reorg must never
     leave the reference with no standing claim."""
 
@@ -158,7 +157,7 @@ class TestStagedSuccession(unittest.TestCase):
 
 
 class TestPolicyOwnedDepth(unittest.TestCase):
-    """P0-2: depth is registry/verifier policy; heights come
+    """Depth is registry/verifier policy; heights come
     from the observer in the security path."""
 
     def setUp(self):
@@ -231,7 +230,7 @@ class TestPolicyOwnedDepth(unittest.TestCase):
 
 
 class TestCheckpointPrefix(unittest.TestCase):
-    """P0-4: check_anchor compares the historical prefix; a
+    """check_anchor compares the historical prefix; a
     rewritten, longer, internally-consistent journal must be
     rejected. Journal creation fails closed on fsync error."""
 
@@ -304,7 +303,7 @@ class TestCheckpointPrefix(unittest.TestCase):
 
 
 class TestVerifierLevels(unittest.TestCase):
-    """P1-5: no unqualified VALID for a never-anchored
+    """No unqualified VALID for a never-anchored
     bundle; each level names what it established."""
 
     def setUp(self):
@@ -368,7 +367,7 @@ class TestVerifierLevels(unittest.TestCase):
 
 
 class TestNetworkScoping(unittest.TestCase):
-    """P1-6: claim references are genesis-scoped; registries
+    """Claim references are genesis-scoped; registries
     and verifiers pin their network."""
 
     def setUp(self):
@@ -420,7 +419,7 @@ class TestNetworkScoping(unittest.TestCase):
 
 
 class TestUTXOLevel(unittest.TestCase):
-    """P1-7: outpoint binding, explicitly typed."""
+    """Outpoint binding, explicitly typed."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -458,7 +457,7 @@ class TestUTXOLevel(unittest.TestCase):
 
 
 class TestRegistrySuitePinning(unittest.TestCase):
-    """P1-8: the registry's accepted set is configuration;
+    """The registry's accepted set is configuration;
     bundles cannot choose their suite."""
 
     def setUp(self):
@@ -498,7 +497,7 @@ class TestRegistrySuitePinning(unittest.TestCase):
 
 
 class TestStrictFormatValidation(unittest.TestCase):
-    """P1-9: correctly-signed but invariant-violating
+    """Correctly-signed but invariant-violating
     records FAIL verification. The violations below are
     introduced BEFORE signing, so both signatures are
     genuine over the violating record - only the format
@@ -568,7 +567,7 @@ class TestStrictFormatValidation(unittest.TestCase):
 
 
 class TestXMSSWireFormat(unittest.TestCase):
-    """P1-10: deterministic seed injection, parameter-set
+    """Deterministic seed injection, parameter-set
     pinning in the wire format, malformed-signature and
     auth-path-position mutation tests."""
 

@@ -1,5 +1,5 @@
-"""Adversarial tests for the hardened stateful signer
-(WAR_ROOM.md finding 5): crash between reservation and sign,
+"""Adversarial tests for the hardened stateful signer:
+crash between reservation and sign,
 restore-from-old-backup, concurrent signing, tampering."""
 import json
 import os

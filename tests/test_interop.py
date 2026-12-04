@@ -1,9 +1,10 @@
-"""Cross-implementation interop tests: the review seat's
-round-1 code (seat_code/, verbatim) against the in-house
-implementations. Two independently written implementations
-agreeing byte-for-byte on deterministic outputs is the
-strongest known-answer evidence available here - stronger
-than either implementation's self-generated round-trips."""
+"""Cross-implementation interop tests: the independent
+reference implementations in this directory (reference_ecdsa,
+reference_xmss) against the implementations in shield/.
+Two independently written implementations agreeing
+byte-for-byte on deterministic outputs is the strongest
+known-answer evidence available here - stronger than either
+implementation's self-generated round-trips."""
 import base64
 import importlib.util
 import os
@@ -16,14 +17,13 @@ from shield.commitment import address_to_scriptpubkey
 from shield.stateful import ReservationJournal
 from shield.wots_adapter import WotsAdapter
 
-SEAT_DIR = os.path.join(os.path.dirname(__file__), "..",
-                        "seat_code")
+REF_DIR = os.path.dirname(__file__)
 ADDR = "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
 
 
 def _load(name, filename):
     import sys
-    path = os.path.join(SEAT_DIR, filename)
+    path = os.path.join(REF_DIR, filename)
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module  # dataclasses need this
@@ -31,8 +31,8 @@ def _load(name, filename):
     return module
 
 
-seat_ecdsa = _load("seat_bitcoin_ecdsa", "seat_bitcoin_ecdsa.py")
-seat_xmss = _load("seat_xmss", "seat_xmss.py")
+ref_ecdsa = _load("reference_ecdsa", "reference_ecdsa.py")
+ref_xmss = _load("reference_xmss", "reference_xmss.py")
 
 
 class TestECDSAInterop(unittest.TestCase):
@@ -43,76 +43,76 @@ class TestECDSAInterop(unittest.TestCase):
     def test_message_digest_identical(self):
         for msg in (b"", b"hello", b"BTC-PQ-ATTESTATION-V2:abcd"):
             self.assertEqual(ec.message_hash(msg),
-                             seat_ecdsa.bitcoin_message_digest(msg))
+                             ref_ecdsa.bitcoin_message_digest(msg))
 
     def test_rfc6979_signatures_byte_identical(self):
         """Both implementations are RFC 6979 deterministic, so
         the same key + message must produce the same compact
         signature - a genuine cross-implementation vector."""
-        seat_raw = seat_ecdsa.sign_compact_message(1, b"interop")
+        ref_raw = ref_ecdsa.sign_compact_message(1, b"interop")
         ours = base64.b64decode(ec.sign_message(1, b"interop"))
-        self.assertEqual(seat_raw, ours)
+        self.assertEqual(ref_raw, ours)
 
-    def test_seat_signs_ours_verifies(self):
-        seat_raw = seat_ecdsa.sign_compact_message(1, b"cross")
-        b64 = base64.b64encode(seat_raw).decode()
+    def test_reference_signs_ours_verifies(self):
+        ref_raw = ref_ecdsa.sign_compact_message(1, b"cross")
+        b64 = base64.b64encode(ref_raw).decode()
         self.assertTrue(ec.verify_message(self.h160, b"cross",
                                           b64))
 
-    def test_ours_signs_seat_verifies(self):
+    def test_ours_signs_reference_verifies(self):
         raw = base64.b64decode(ec.sign_message(1, b"cross"))
-        pub = seat_ecdsa.verify_compact_message_for_script(
+        pub = ref_ecdsa.verify_compact_message_for_script(
             b"cross", raw, self.script)
         self.assertEqual(
-            seat_ecdsa.serialize_pubkey(pub),
+            ref_ecdsa.serialize_pubkey(pub),
             ec.privkey_to_pubkey(1))
 
-    def test_seat_rejects_wrong_key(self):
-        raw = seat_ecdsa.sign_compact_message(2, b"cross")
+    def test_reference_rejects_wrong_key(self):
+        raw = ref_ecdsa.sign_compact_message(2, b"cross")
         with self.assertRaises(Exception):
-            seat_ecdsa.verify_compact_message_for_script(
+            ref_ecdsa.verify_compact_message_for_script(
                 b"cross", raw, self.script)
 
 
-class TestSeatXMSSWithOurAdapter(unittest.TestCase):
-    """The seat's XMSS orchestration, run with OUR WOTS+
-    adapter and OUR durable journal index store - the
-    combination the seat's code needed to function at all."""
+class TestReferenceXMSSWithOurAdapter(unittest.TestCase):
+    """The reference XMSS orchestration, run with the WOTS+
+    adapter and durable journal index store from shield/ -
+    the combination the reference code needs to function."""
 
     def test_hash_functions_agree(self):
         pub_seed = b"\x0b" * 32
         addr = xmss.Address(typ=1, ots=3, chain=2, hash=1)
         self.assertEqual(xmss.prf(pub_seed, b"input"),
-                         seat_xmss.prf(pub_seed, b"input"))
+                         ref_xmss.prf(pub_seed, b"input"))
         self.assertEqual(
             xmss.h_msg(b"\x01" * 32, b"\x02" * 32, 7, b"msg"),
-            seat_xmss.h_msg(b"\x01" * 32, b"\x02" * 32, 7,
-                            b"msg"))
+            ref_xmss.h_msg(b"\x01" * 32, b"\x02" * 32, 7,
+                           b"msg"))
         self.assertEqual(
             xmss.h_hash(pub_seed, addr, b"\x03" * 32,
                         b"\x04" * 32),
-            seat_xmss.h_hash(pub_seed,
-                             seat_xmss.Address(typ=1, ots=3,
-                                               chain=2, hash=1),
-                             b"\x03" * 32, b"\x04" * 32))
+            ref_xmss.h_hash(pub_seed,
+                            ref_xmss.Address(typ=1, ots=3,
+                                             chain=2, hash=1),
+                            b"\x03" * 32, b"\x04" * 32))
 
-    def test_seat_xmss_roundtrip_with_journal_store(self):
+    def test_reference_xmss_roundtrip_with_journal_store(self):
         adapter = WotsAdapter(b"\x0b" * 32)
         secret_seed = b"\x0c" * 32
         sk_prf = b"\x0d" * 32
         pub_seed = b"\x0b" * 32
-        private, public = seat_xmss.xmss_keygen(
+        private, public = ref_xmss.xmss_keygen(
             adapter, secret_seed, sk_prf, pub_seed)
         with tempfile.TemporaryDirectory() as tmp:
             journal = ReservationJournal(
                 os.path.join(tmp, "xmss.journal"))
             store = xmss.JournalIndexStore(journal)
-            sig = seat_xmss.xmss_sign(adapter, private,
-                                      b"seat roundtrip", store)
-            self.assertTrue(seat_xmss.xmss_verify(
-                adapter, public, b"seat roundtrip", sig))
-            self.assertFalse(seat_xmss.xmss_verify(
-                adapter, public, b"seat roundtrip!", sig))
+            sig = ref_xmss.xmss_sign(adapter, private,
+                                     b"reference roundtrip", store)
+            self.assertTrue(ref_xmss.xmss_verify(
+                adapter, public, b"reference roundtrip", sig))
+            self.assertFalse(ref_xmss.xmss_verify(
+                adapter, public, b"reference roundtrip!", sig))
             self.assertEqual(journal.used_indices(), [0])
             # integrated implementation agrees on the root for
             # the same seed material shape

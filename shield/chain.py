@@ -1,5 +1,5 @@
 """Chain context: network identity and the chain-observer
-adapter (WAR_ROOM.md round 2, findings P0-2 and P1-6).
+adapter.
 
 Two things live here:
 

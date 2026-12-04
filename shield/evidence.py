@@ -1,9 +1,9 @@
-"""Typed evidence objects (WAR_ROOM.md round 2, finding P0-3).
+"""Typed evidence objects.
 
-Round 2's migration finding, in one sentence: a security
-transition that accepts ``attestation_valid=True`` from its
-caller has no preconditions at all - the caller *is* the
-precondition. This module replaces booleans with evidence:
+The design rule, in one sentence: a security transition that
+accepts ``attestation_valid=True`` from its caller has no
+preconditions at all - the caller *is* the precondition.
+This module replaces booleans with evidence:
 small immutable objects that
 
 * can only be constructed by the component that performed

@@ -3,9 +3,8 @@
 WOTS+ keys are one-time: signing two different messages with the
 same key index destroys the scheme's security (an attacker who
 sees two signatures under one key can forge). This module makes
-reuse impossible rather than merely discouraged, and - since the
-external review (WAR_ROOM.md, finding 5) - makes the state itself
-rollback- and tamper-evident:
+reuse impossible rather than merely discouraged, and makes
+the state itself rollback- and tamper-evident:
 
 * Keys are derived deterministically from a master seed by index
   (index = a separate one-time key).
@@ -95,7 +94,7 @@ def _fsync_dir(path: str) -> None:
 
 
 def _fsync_dir_strict(path: str) -> None:
-    """Directory fsync that FAILS CLOSED (round 2, P0-4).
+    """Directory fsync that FAILS CLOSED.
     Used on the journal-creation path: a journal whose
     directory entry is not durably recorded may vanish in a
     crash, taking the reservation record with it - exactly
@@ -142,7 +141,7 @@ class ReservationJournal:
     def _create(self) -> None:
         """Create a new empty journal, durably: the file and
         its directory entry are fsync'd, and any failure is a
-        hard error (round 2, P0-4) - a signer must never run
+        hard error - a signer must never run
         on a journal whose creation might not survive the
         crash the journal exists to outlive."""
         directory = os.path.dirname(os.path.abspath(self._path))
@@ -249,8 +248,8 @@ class ReservationJournal:
                 "digest": digest.hex()}
 
     def checkpoint(self) -> dict:
-        """The complete signer-state checkpoint (round 2,
-        P0-4): entry count, head hash and anchor digest of
+        """The complete signer-state checkpoint: entry
+        count, head hash and anchor digest of
         this journal. Attestation records bind this whole
         structure - not a bare digest - so a verifier can see
         exactly which state was attested."""
@@ -284,7 +283,7 @@ class ReservationJournal:
         """Fail closed if this journal is below - or diverges
         from - an anchored high-water mark.
 
-        Round 2, P0-4: the comparison is against the journal
+        The comparison is against the journal
         PREFIX at the anchored entry count, not only against
         the live head when counts happen to be equal. A
         rewritten journal that recomputes its own hash chain
@@ -484,8 +483,8 @@ class OneTimeKeyRing:
         return self._journal.preview_anchor_after(index)
 
     def state_checkpoint(self) -> dict:
-        """The complete signer-state checkpoint for this ring
-        (round 2, P0-4). A one-time ring has no XMSS tree, so
+        """The complete signer-state checkpoint for this ring.
+        A one-time ring has no XMSS tree, so
         the XMSS fields carry their null values (zero root,
         leaf index -1)."""
         cp = self._journal.checkpoint()

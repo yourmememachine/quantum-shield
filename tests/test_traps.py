@@ -1,4 +1,4 @@
-"""The review seat's trap list, as tests: field-mutation
+"""Adversarial trap tests: field-mutation
 replay, canonical-encoding tampering, proof-of-possession
 circularity, wrong-suite verification, verifier exceptions,
 ECDSA malleability, and the rejected script types."""
@@ -141,7 +141,7 @@ class TestECDSATraps(unittest.TestCase):
         raw[0] = 27 + (recid ^ 1) + compressed
         malleated = base64.b64encode(bytes(raw)).decode()
         # The (r, N-s) twin is a mathematically valid ECDSA
-        # signature - and is rejected, per the seat's rule.
+        # signature - and is rejected, per the format rule.
         self.assertFalse(ec.verify_message(
             self.h160, b"malleability", malleated))
 

@@ -1,12 +1,11 @@
-"""Standalone verifier for Attestation v2 bundles
-(WAR_ROOM.md finding 7; round-3 revision per round 2, P1-5).
+"""Standalone verifier for Attestation v2 bundles.
 
 This module is deliberately independent of the signing side:
 it imports the *verification* halves of the crypto modules and
 the canonical-encoding rules, and nothing from the signer
 state, the key ring, the registry, or any database.
 
-**Verification levels (round 2, P1-5).** Round 2's verifier
+**Verification levels.** An earlier verifier design
 returned an unqualified VALID for a bundle that had never
 been anchored anywhere - a bundle its author may have created
 a minute ago, indistinguishable in the output from one
@@ -36,8 +35,8 @@ checked, and the CLI prints the level with every verdict.
 
 Checks shared by all levels, in order: strict format
 validation (the bundle is assumed hostile - exact field
-lengths, suite-exact key/signature sizes, bounded ranges;
-round 2, P1-9); script hash and address/script consistency;
+lengths, suite-exact key/signature sizes, bounded ranges);
+script hash and address/script consistency;
 PQ key hash; canonical anchor recomputation; legacy ECDSA
 authorisation against the script's HASH160; PQ proof of
 possession; and, when the bundle carries a succession link,

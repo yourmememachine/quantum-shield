@@ -21,8 +21,9 @@ Details:
 WARNING: this implementation is NOT constant-time (Python big
 integers, affine formulas). Use it for verification,
 interoperability and testing - never as a hardened production
-signer holding real secrets. The same warning applies to the
-review seat's implementation; both are reference code.
+signer holding real secrets. The same warning applies to
+the reference implementation in tests/; both are reference
+code.
 """
 
 from __future__ import annotations
@@ -278,9 +279,9 @@ def verify_message(address_hash160: bytes, message: bytes,
         return False
     try:
         r, s, recid, compressed = _parse_signature(signature_b64)
-        # Merged from the review seat's implementation: reject
-        # high-S (malleable) signatures on the recovery path,
-        # as the seat's compact-message recovery does.
+        # Reject high-S (malleable) signatures on the recovery
+        # path, matching the reference implementation's
+        # compact-message recovery.
         if s > N // 2:
             return False
         pub = recover_pubkey(message_hash(message), r, s, recid,

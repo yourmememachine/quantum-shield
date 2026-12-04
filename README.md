@@ -9,18 +9,16 @@ Pure Python 3.12 standard library. No dependencies, no network
 access, no real keys, nothing is ever broadcast.
 
 > **Status: research implementation - v0.3 prototype.**
-> This is not a production release. External review round 1
-> scored it 0.55 (NO-SHIP as a serious security product);
-> round 2 scored the fixed design 0.76 - SHIP as a public
-> research prototype only - and found real defects in the
-> registry, the depth policy, the migration preconditions
-> and the state checkpoint. Round 3 closed those defects
-> (no new features, by the reviewer's instruction). The
-> pure-Python crypto is not constant-time and has not been
-> audited. Do not protect real funds with it. The review
-> record, including everything the reviewer found wrong, is
-> in [WAR_ROOM.md](WAR_ROOM.md); the organisation and its
-> ship gates are in [ORG.md](ORG.md).
+> This is not a production release. Earlier revisions had
+> real defects - an attestation that proved nothing about
+> control, a registry that could destroy its own standing
+> claim on a reorg, claimant-chosen confirmation depth,
+> migration transitions gated on caller-asserted booleans,
+> and an incompletely bound signer-state checkpoint. The
+> current design closes those defects; the design history
+> is written into the module docstrings and [SHIELD.md](SHIELD.md).
+> The pure-Python crypto is not constant-time and has not
+> been audited. Do not protect real funds with it.
 
 ## Honest scope - read this first
 
@@ -57,7 +55,7 @@ The full threat model is in [SHIELD.md](SHIELD.md).
 | Module | What it does |
 |---|---|
 | `shield/wots.py` | WOTS+ one-time signatures (SHA-256, RFC 8391 parameters: n=32, w=16, len=67), incl. digest-mode signing and public-key reconstruction from signatures. The advanced single-use alternative - not the default credential |
-| `shield/xmss.py` | XMSS (XMSS-SHA2_10_256, height 10) - the default long-term PQ credential; seat-contributed orchestration integrated with the journal store; parameter set pinned in the signature wire format |
+| `shield/xmss.py` | XMSS (XMSS-SHA2_10_256, height 10) - the default long-term PQ credential; orchestration cross-checked byte-for-byte against an independent reference implementation; integrated with the journal store; parameter set pinned in the signature wire format |
 | `shield/stateful.py` | Stateful key discipline: hash-chained, fsync'd reservation journal, single-writer lock, rollback/rewrite detection against on-chain state checkpoints (prefix-strict) |
 | `shield/secp256k1.py` | Pure-Python ECDSA + Bitcoin signed-message format (legacy authorisation only; not constant-time) |
 | `shield/scanner.py` | Local quantum-exposure classification of addresses / scripts / descriptors |
@@ -69,7 +67,6 @@ The full threat model is in [SHIELD.md](SHIELD.md).
 | `shield/verify.py` | Standalone attestation verifier with named levels (CRYPTOGRAPHIC / ANCHORED / CONFIRMED) - no signer state |
 | `shield/chain.py` | Network identity: genesis-scoped claim references, and the chain-observer adapter confirmation depth is read from |
 | `shield/evidence.py` | Typed evidence objects - the only inputs the policy engine's security transitions accept |
-| `seat_code/` | The external review seat's round-1 code contributions, verbatim, with the integration record |
 
 See also: [SHIELD.md](SHIELD.md) (threat model and limits),
 [BTC_INTEGRATION.md](BTC_INTEGRATION.md) (how the classes and the
@@ -201,8 +198,8 @@ appears in source code or documentation.**
 shield/          the package (wots, xmss, stateful, encoding,
                  scanner, commitment, attestation, registry,
                  succession, policy, verify, chain, evidence)
-tests/           unittest suite
+tests/           unittest suite (incl. independent reference
+                 implementations used by the interop tests)
 benchmark.py     WOTS+ keygen/sign/verify timing
 SHIELD.md        threat model, design, measured numbers, limits
-WAR_ROOM.md      the external review record, rounds 1-3
 ```

@@ -1,6 +1,6 @@
 """Attestation v2 - authenticated post-quantum ownership evidence.
 
-Why v2 exists (WAR_ROOM.md finding 1): the v1 commitment was a
+Why v2 exists: the v1 commitment was a
 bare SHA256d(payload) binding a PQ key hash to an address. That
 proved NOTHING about control - anyone could build such a payload
 for anyone else's address and anchor it. A claim that costs
@@ -23,7 +23,7 @@ Only the 32-byte anchor goes on-chain (the existing OP_RETURN
 builder in shield.commitment carries it unchanged). The record
 preimage stays off-chain until reveal, and the salt makes the
 anchor a HIDING commitment: the anchor alone reveals nothing
-about the address or the PQ key (finding 2).
+about the address or the PQ key.
 
 Two independent authorisations sign the anchor, and an
 attestation is valid only if BOTH verify:
@@ -47,9 +47,9 @@ evidence for whatever recognition or recovery process exists
 when it is revealed, anchored at a time when forging the
 legacy half was infeasible.
 
-Round-3 revisions (WAR_ROOM.md round 2):
+Design revisions in the current format:
 
-* **Signer-state checkpoint (P0-4).** The record binds the
+* **Signer-state checkpoint.** The record binds the
   signer's COMPLETE state checkpoint - journal entry count,
   journal head hash, state anchor digest, XMSS public root,
   XMSS leaf index - computed as it will be AFTER this
@@ -57,7 +57,7 @@ Round-3 revisions (WAR_ROOM.md round 2):
   the fields a verifier needs to see; and the journal now
   checks anchors against the historical prefix, so a state
   rollback or rewrite below the checkpoint is detectable.
-* **Claim typing (P1-7).** A record is explicitly
+* **Claim typing.** A record is explicitly
   ADDRESS_LEVEL (binds the PQ key to a script/address: it
   speaks for any output paying to that script, and says
   nothing about any specific coin) or UTXO_LEVEL (additionally
@@ -65,22 +65,22 @@ Round-3 revisions (WAR_ROOM.md round 2):
   output only, and goes stale for any successor output when
   the coin is spent - the spend creates a new outpoint, which
   needs its own attestation).
-* **Strict format validation (P1-9).** Verification treats
+* **Strict format validation.** Verification treats
   every bundle as hostile: field lengths, ranges and suite
   sizes are validated exactly before any cryptography runs.
   A correctly-signed record that violates a format invariant
   (a 31-byte salt, a zero min_confirmations, an oversized
   public key) FAILS verification - the invariants are part of
   the format, not courtesy checks.
-* **Network scoping (P1-6).** The claim reference is
+* **Network scoping.** The claim reference is
   H(network genesis hash || scriptPubKey) (shield.chain), so
   claims on different networks can never collide; verifiers
   pin the expected network out of band.
 
-Note: the round-3 record revision is wire-incompatible with
-pre-round-3 bundles (the state binding changed shape). Old
-bundles fail strict validation and are rejected - fail
-closed, as a research prototype should.
+Note: the current record revision is wire-incompatible
+with earlier bundles (the state binding changed shape).
+Old bundles fail strict validation and are rejected -
+fail closed, as a research prototype should.
 """
 
 from __future__ import annotations
@@ -104,7 +104,7 @@ ADDRESS_LEVEL = "ADDRESS_LEVEL"
 UTXO_LEVEL = "UTXO_LEVEL"
 CLAIM_TYPES = (ADDRESS_LEVEL, UTXO_LEVEL)
 
-# Format bounds (P1-9). These are part of the wire format.
+# Format bounds. These are part of the wire format.
 MIN_CONFIRMATIONS_FLOOR = 1
 MAX_MIN_CONFIRMATIONS = 100_000
 MAX_CREATED_HEIGHT = 1_000_000_000
@@ -264,7 +264,7 @@ def script_hash160(script_pubkey: bytes) -> bytes:
         "references only")
 
 
-# ---- strict format validation (P1-9) ----
+# ---- strict format validation ----
 
 def _hex_len(value, expected: int):
     """(ok, reason): value is a hex string of exactly
@@ -586,7 +586,7 @@ def verify_attestation(bundle: dict,
                        expected_pq_algorithm: str = None,
                        expected_network: str = None) -> bool:
     """Full cryptographic validation of a bundle: strict
-    format validation first (P1-9), then canonical anchor,
+    format validation first, then canonical anchor,
     legacy ECDSA authorisation against the referenced
     script's HASH160, and the PQ proof of possession. Returns
     False (never raises) for any malformed or tampered bundle.
@@ -621,7 +621,7 @@ def verify_attestation(bundle: dict,
             return False
         # legacy authorisation
         key_hash = script_hash160(script)
-        # Seat boundary, adopted: a P2WPKH reference commits to
+        # Format boundary: a P2WPKH reference commits to
         # a COMPRESSED key; a signature whose header claims an
         # uncompressed key cannot authorise it.
         if script[:2] == b"\x00\x14":

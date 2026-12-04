@@ -1,8 +1,8 @@
 """Migration state machine + capability boundary, evidence
-edition (round 2, P0-3): transitions accept typed evidence
+edition: transitions accept typed evidence
 objects issued by the verifying components - never booleans.
-The pre-round-3 tests passed True/False into these
-transitions; that API was the finding."""
+Earlier tests passed True/False into these
+transitions; that API was the defect."""
 import os
 import tempfile
 import unittest
@@ -32,7 +32,7 @@ class TestCapabilityBoundary(unittest.TestCase):
         self.assertFalse(cap["pq_spendable"])
 
     def test_boolean_assertion_raises(self):
-        """The round-2 defect, as a test: capability_status
+        """The earlier defect, as a test: capability_status
         (True) used to return PQ-SPENDABLE. It now raises -
         spendability is evidence, not an assertion."""
         with self.assertRaises(TypeError):

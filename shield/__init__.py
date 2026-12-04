@@ -17,6 +17,11 @@ Components:
                 machine, and the PQ-COMMITTED / PQ-SPENDABLE
                 capability boundary
   verify      - standalone bundle verifier (no signer state)
+  chain       - network identity (genesis-scoped claim
+                references) and the chain-observer adapter
+                that confirmation depth is read from
+  evidence    - typed evidence objects: the only inputs the
+                policy engine's security transitions accept
 
 Honest scope, up front: this layer cannot change Bitcoin's
 protocol and cannot rescue coins whose public keys are already
@@ -28,9 +33,9 @@ not consensus spending rights. See README.md and SHIELD.md.
 
 from . import (wots, xmss, stateful, secp256k1, scanner,
                commitment, attestation, registry, succession,
-               policy, verify)
+               policy, verify, chain, evidence)
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 __all__ = ["wots", "xmss", "stateful", "secp256k1", "scanner",
            "commitment", "attestation", "registry", "succession",
-           "policy", "verify", "__version__"]
+           "policy", "verify", "chain", "evidence", "__version__"]

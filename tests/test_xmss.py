@@ -23,8 +23,16 @@ class TestXMSS(unittest.TestCase):
     def test_parameters(self):
         self.assertEqual(xmss.HEIGHT, 10)
         self.assertEqual(xmss.LEAVES, 1024)
-        # idx(4) || H_msg randomiser r(32) || WOTS+ sig || path
-        self.assertEqual(xmss.SIG_SIZE, 4 + 32 + 67 * 32 + 10 * 32)
+        # body: idx(4) || H_msg randomiser r(32) || WOTS+ sig
+        # || auth path; the wire format prepends the
+        # parameter-set header (length byte + ASCII id).
+        self.assertEqual(xmss.SIG_BODY_SIZE,
+                         4 + 32 + 67 * 32 + 10 * 32)
+        self.assertEqual(xmss.PARAMETER_SET_ID,
+                         "XMSS-SHA2_10_256")
+        self.assertEqual(
+            xmss.SIG_SIZE,
+            1 + len("XMSS-SHA2_10_256") + xmss.SIG_BODY_SIZE)
 
     def test_public_key_is_root_plus_seed(self):
         kp = shared_keypair()

@@ -22,8 +22,8 @@ def _record(ring, index=0, **kw):
         pq_public_key=ring.public_key(index),
         succession_ref=wots.public_key_hash(
             ring.public_key(index + 1)),
-        signer_state_digest=bytes.fromhex(
-            ring.preview_state_anchor(index)["digest"]),
+        signer_state_checkpoint=ring.preview_state_checkpoint(
+            index),
         min_confirmations=6,
         created_height=100,
         created_at=1700000000,
@@ -109,11 +109,11 @@ class TestAttestation(unittest.TestCase):
         self.assertNotEqual(rec_a["salt"], rec_b["salt"])
         self.assertEqual(len(bytes.fromhex(rec_a["salt"])), 32)
 
-    def test_state_digest_is_post_reservation(self):
+    def test_state_checkpoint_is_post_reservation(self):
         bundle = self._bundle()
         self.assertEqual(
-            bundle["record"]["signer_state_digest"],
-            self.ring.state_anchor()["digest"])
+            bundle["record"]["signer_state_checkpoint"],
+            self.ring.state_checkpoint())
 
     def test_canonical_encoding_deterministic(self):
         rec = _record(self.ring, salt=b"\x09" * 32,

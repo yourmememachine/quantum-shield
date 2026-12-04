@@ -42,14 +42,15 @@ from __future__ import annotations
 import hashlib
 import struct
 
-from . import wots
+from . import evidence, wots
 
 MAGIC = b"QSX1"
 VERSION = 1
 ZERO32 = b"\x00" * 32
 
 __all__ = ["MAGIC", "VERSION", "build_link", "parse_link",
-           "link_hash", "verify_chain", "verify_rotation"]
+           "link_hash", "verify_chain", "verify_rotation",
+           "verify_succession_proof"]
 
 
 def _sha256d(b: bytes) -> bytes:
@@ -125,6 +126,23 @@ def verify_chain(payloads) -> bool:
         if link["timestamp"] < prev["timestamp"]:
             return False
     return True
+
+
+def verify_succession_proof(payloads):
+    """verify_chain, returning typed evidence
+    (shield.evidence.VerifiedSuccessionProof) on success and
+    None on failure. The evidence carries the chain head's
+    pre-committed NEXT PQ key hash - the value a claim's
+    succession_ref must equal for this proof to speak for
+    that claim. This is the only minting path for that
+    evidence type."""
+    if not payloads or not verify_chain(payloads):
+        return None
+    head = parse_link(payloads[-1])
+    return evidence.VerifiedSuccessionProof._mint(
+        head_link_hash=link_hash(payloads[-1]).hex(),
+        address=head["address"],
+        next_pq_hash=head["next_pq_hash"].hex())
 
 
 def verify_rotation(new_payload: bytes, signature: bytes,

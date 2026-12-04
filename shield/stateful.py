@@ -94,6 +94,31 @@ def _fsync_dir(path: str) -> None:
         os.close(fd)
 
 
+def _fsync_dir_strict(path: str) -> None:
+    """Directory fsync that FAILS CLOSED (round 2, P0-4).
+    Used on the journal-creation path: a journal whose
+    directory entry is not durably recorded may vanish in a
+    crash, taking the reservation record with it - exactly
+    the loss this journal exists to prevent. Silently
+    ignoring that failure would manufacture a durability
+    guarantee the filesystem never gave."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError as exc:
+        raise StateIntegrityError(
+            "cannot open journal directory %s for fsync: %s"
+            % (path, exc))
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        raise StateIntegrityError(
+            "directory fsync failed for %s: %s - refusing to "
+            "create a journal whose durability cannot be "
+            "established" % (path, exc))
+    finally:
+        os.close(fd)
+
+
 class ReservationJournal:
     """Append-only, hash-chained reservation journal.
 
@@ -111,6 +136,35 @@ class ReservationJournal:
         self._head = _GENESIS
         if os.path.exists(journal_path):
             self._load()
+        else:
+            self._create()
+
+    def _create(self) -> None:
+        """Create a new empty journal, durably: the file and
+        its directory entry are fsync'd, and any failure is a
+        hard error (round 2, P0-4) - a signer must never run
+        on a journal whose creation might not survive the
+        crash the journal exists to outlive."""
+        directory = os.path.dirname(os.path.abspath(self._path))
+        try:
+            fd = os.open(self._path,
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            self._load()
+            return
+        except OSError as exc:
+            raise StateIntegrityError(
+                "cannot create journal %s: %s"
+                % (self._path, exc))
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            raise StateIntegrityError(
+                "cannot fsync new journal %s: %s"
+                % (self._path, exc))
+        finally:
+            os.close(fd)
+        _fsync_dir_strict(directory)
 
     # -- loading / verification --
     def _load(self) -> None:
@@ -170,32 +224,77 @@ class ReservationJournal:
     def head(self) -> bytes:
         return self._head
 
+    @staticmethod
+    def _anchor_digest(head: bytes, count: int) -> bytes:
+        return _sha256(b"QS-STATE-ANCHOR" + head
+                       + count.to_bytes(8, "big"))
+
+    def entry_hash_at(self, count: int) -> bytes:
+        """The journal head after exactly ``count`` entries -
+        the historical head, even when the live journal is
+        longer. ``count`` 0 is the genesis head."""
+        if count < 0 or count > len(self._entries):
+            raise ValueError("entry count %d outside journal"
+                             % count)
+        if count == 0:
+            return _GENESIS
+        return bytes.fromhex(self._entries[count - 1]["hash"])
+
     def anchor(self) -> dict:
         """The externally-anchorable high-water mark."""
-        digest = _sha256(b"QS-STATE-ANCHOR" + self._head
-                         + len(self._entries).to_bytes(8, "big"))
+        digest = self._anchor_digest(self._head,
+                                     len(self._entries))
         return {"entries": len(self._entries),
                 "head": self._head.hex(),
                 "digest": digest.hex()}
 
+    def checkpoint(self) -> dict:
+        """The complete signer-state checkpoint (round 2,
+        P0-4): entry count, head hash and anchor digest of
+        this journal. Attestation records bind this whole
+        structure - not a bare digest - so a verifier can see
+        exactly which state was attested."""
+        a = self.anchor()
+        return {"journal_entry_count": a["entries"],
+                "journal_head_hash": a["head"],
+                "state_anchor_digest": a["digest"]}
+
     def preview_anchor_after(self, index: int) -> dict:
         """The anchor this journal WILL have after reserving
         ``index`` next - deterministic from the current head.
-        Attestation records embed this preview as their
-        signer-state digest, so the digest names the state that
-        includes the attestation's own signature reservation."""
+        Attestation records embed this preview in their
+        signer-state checkpoint, so the checkpoint names the
+        state that includes the attestation's own signature
+        reservation."""
         seq = len(self._entries)
         entry_hash = _sha256(self._head + seq.to_bytes(8, "big")
                              + index.to_bytes(8, "big")
                              + b"QS-JOURNAL-RESERVE")
-        digest = _sha256(b"QS-STATE-ANCHOR" + entry_hash
-                         + (seq + 1).to_bytes(8, "big"))
+        digest = self._anchor_digest(entry_hash, seq + 1)
         return {"entries": seq + 1, "head": entry_hash.hex(),
                 "digest": digest.hex()}
 
+    def preview_checkpoint_after(self, index: int) -> dict:
+        a = self.preview_anchor_after(index)
+        return {"journal_entry_count": a["entries"],
+                "journal_head_hash": a["head"],
+                "state_anchor_digest": a["digest"]}
+
     def check_anchor(self, anchor: dict) -> None:
-        """Fail closed if this journal is below (or diverges
-        from) an anchored high-water mark."""
+        """Fail closed if this journal is below - or diverges
+        from - an anchored high-water mark.
+
+        Round 2, P0-4: the comparison is against the journal
+        PREFIX at the anchored entry count, not only against
+        the live head when counts happen to be equal. A
+        rewritten journal that recomputes its own hash chain
+        over different reservations and grows LONGER than the
+        anchor previously sailed through (more entries looked
+        like progress). Now the historical head at the
+        anchored count must equal the anchored head, and the
+        digest recomputed from that prefix must equal the
+        anchored digest: any prefix divergence is rejected,
+        however long the rewritten journal is."""
         if anchor is None:
             return
         a_entries = int(anchor["entries"])
@@ -205,11 +304,22 @@ class ReservationJournal:
                 "high-water mark is %d: this state is a restored "
                 "old backup (or was rolled back); refusing to "
                 "sign" % (len(self._entries), a_entries))
-        if len(self._entries) == a_entries:
-            if self.anchor()["digest"] != anchor["digest"]:
-                raise StateIntegrityError(
-                    "journal head does not match the anchored "
-                    "digest at the same entry count")
+        prefix_head = self.entry_hash_at(a_entries)
+        prefix_digest = self._anchor_digest(
+            prefix_head, a_entries).hex()
+        if anchor.get("head") is not None \
+                and prefix_head.hex() != anchor["head"]:
+            raise StateIntegrityError(
+                "journal prefix diverges from the anchored "
+                "head at entry %d: the journal was rewritten "
+                "below its anchored high-water mark"
+                % a_entries)
+        if prefix_digest != anchor["digest"]:
+            raise StateIntegrityError(
+                "journal prefix digest does not match the "
+                "anchored digest at entry %d: the journal was "
+                "rewritten below its anchored high-water mark"
+                % a_entries)
 
     # -- mutation --
     def reserve(self, index: int, crash_hook=None) -> None:
@@ -372,6 +482,25 @@ class OneTimeKeyRing:
         """The state anchor after ``index`` is reserved - see
         ReservationJournal.preview_anchor_after."""
         return self._journal.preview_anchor_after(index)
+
+    def state_checkpoint(self) -> dict:
+        """The complete signer-state checkpoint for this ring
+        (round 2, P0-4). A one-time ring has no XMSS tree, so
+        the XMSS fields carry their null values (zero root,
+        leaf index -1)."""
+        cp = self._journal.checkpoint()
+        cp["xmss_public_root"] = (b"\x00" * 32).hex()
+        cp["xmss_leaf_index"] = -1
+        return cp
+
+    def preview_state_checkpoint(self, index: int) -> dict:
+        """The checkpoint this ring WILL have after ``index``
+        is reserved - the value an attestation record binds
+        before the signature exists."""
+        cp = self._journal.preview_checkpoint_after(index)
+        cp["xmss_public_root"] = (b"\x00" * 32).hex()
+        cp["xmss_leaf_index"] = -1
+        return cp
 
     def check_anchor(self, anchor: dict) -> None:
         self._journal.reload()

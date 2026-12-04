@@ -38,6 +38,37 @@ half-implemented.
 
 WARNING: pure Python, not constant-time. Verification and
 research use; production custody needs a hardened signer.
+
+Wire format (round 2, P1-10): every signature produced here
+carries a parameter-set header - one length byte plus the
+ASCII identifier ``XMSS-SHA2_10_256`` - before the RFC-shaped
+body (index || r || WOTS+ signature || auth path). The header
+pins the exact parameter set in the wire format itself: a
+signature made under any other parameter set (different
+height, different hash) is rejected at the header, not merely
+by failing to verify. The public key stays the RFC shape
+(root || public seed); the parameter set is also named by
+``PARAMETER_SET_ID`` for out-of-band pinning.
+
+Evidence status - what backs the claim "this is XMSS",
+stated precisely (round 2, P1-10):
+
+* Parameter pinning: the construction's parameters match the
+  RFC 8391 XMSS-SHA2_10_256 parameter set (n=32, w=16,
+  len=67, h=10) and are pinned by tests.
+* Self-consistency: sign/verify round-trips across leaves,
+  and rejection of wrong messages, wrong roots, and mutated
+  signature/auth-path bytes (tests/test_xmss.py).
+* Cross-implementation agreement: this orchestration and the
+  WOTS+ adapter it runs on were checked against each other
+  and against the in-house implementation they replaced
+  (tests/test_seat_interop.py) - two independent code paths
+  agreeing byte-for-byte on hashes and signatures.
+* NOT claimed: conformance against the RFC 8391 printed test
+  vectors. Those vectors are not reproduced here (a vector
+  typed from memory would be worse than none), so RFC
+  conformance rests on the structural and cross-implementation
+  evidence above, and the docs say so wherever it matters.
 """
 
 from __future__ import annotations
@@ -53,10 +84,17 @@ from .wots_adapter import WotsAdapter
 HEIGHT = 10
 LEAVES = 1 << HEIGHT
 N = 32
-SIG_SIZE = 4 + N + wots.LEN * wots.N + HEIGHT * N  # 2500
+
+# The exact parameter set, pinned in the wire format.
+PARAMETER_SET_ID = "XMSS-SHA2_10_256"
+_SIG_HEADER = bytes([len(PARAMETER_SET_ID)]) \
+    + PARAMETER_SET_ID.encode("ascii")
+SIG_BODY_SIZE = 4 + N + wots.LEN * wots.N + HEIGHT * N  # 2500
+SIG_SIZE = len(_SIG_HEADER) + SIG_BODY_SIZE
 
 __all__ = [
-    "HEIGHT", "LEAVES", "SIG_SIZE", "Address", "XMSSKeyPair",
+    "HEIGHT", "LEAVES", "SIG_SIZE", "SIG_BODY_SIZE",
+    "PARAMETER_SET_ID", "Address", "XMSSKeyPair",
     "XMSSSigner", "JournalIndexStore", "keygen", "sign",
     "verify", "signature_leaf_index",
 ]
@@ -240,7 +278,8 @@ class XMSSKeyPair:
         _pk, sk = self.adapter.wots_keygen(leaf_seed, addr)
         sig = self.adapter.wots_sign(digest, sk, addr)
         path = _auth_path(private.levels, idx)
-        return _u32(idx) + r + sig + b"".join(path)
+        return _SIG_HEADER + _u32(idx) + r + sig \
+            + b"".join(path)
 
 
 def keygen(master_seed: bytes) -> XMSSKeyPair:
@@ -253,7 +292,14 @@ def sign(message: bytes, keypair: XMSSKeyPair,
 
 
 def signature_leaf_index(signature: bytes) -> int:
-    return int.from_bytes(signature[:4], "big")
+    """The leaf index a signature claims, or -1 if the
+    signature does not carry this parameter set's header."""
+    if not signature.startswith(_SIG_HEADER):
+        return -1
+    body = signature[len(_SIG_HEADER):]
+    if len(body) < 4:
+        return -1
+    return int.from_bytes(body[:4], "big")
 
 
 def verify(message: bytes, signature: bytes,
@@ -261,11 +307,16 @@ def verify(message: bytes, signature: bytes,
     """Seat-orchestration verification: recover the WOTS+
     public key from the signature via the adapter, compress
     with the L-tree, walk the authentication path to the
-    root. Malformed inputs return False."""
+    root. Malformed inputs return False - including any
+    signature whose parameter-set header is missing or names
+    a different parameter set."""
     if len(public_key) != 64 or len(signature) != SIG_SIZE:
         return False
+    if not signature.startswith(_SIG_HEADER):
+        return False
+    signature = signature[len(_SIG_HEADER):]
     root, pub_seed = public_key[:32], public_key[32:]
-    idx = signature_leaf_index(signature)
+    idx = int.from_bytes(signature[:4], "big")
     if idx >= LEAVES:
         return False
     r = signature[4:4 + N]
@@ -337,12 +388,37 @@ class XMSSSigner:
     def state_anchor(self) -> dict:
         return self._journal.anchor()
 
-    def preview_state_anchor(self) -> dict:
-        nxt = 0
+    def next_leaf_index(self) -> int:
         used = set(self._journal.used_indices())
+        nxt = 0
         while nxt in used:
             nxt += 1
-        return self._journal.preview_anchor_after(nxt)
+        return nxt
+
+    def preview_state_anchor(self) -> dict:
+        return self._journal.preview_anchor_after(
+            self.next_leaf_index())
+
+    def state_checkpoint(self) -> dict:
+        """The complete signer-state checkpoint (round 2,
+        P0-4): journal fields plus this signer's XMSS root
+        and the leaf index its most recent signature used
+        (-1 before any signature)."""
+        cp = self._journal.checkpoint()
+        cp["xmss_public_root"] = self.keypair.root.hex()
+        used = self._journal.used_indices()
+        cp["xmss_leaf_index"] = used[-1] if used else -1
+        return cp
+
+    def preview_state_checkpoint(self) -> dict:
+        """The checkpoint this signer WILL have after its
+        next signature - the value an attestation record
+        binds before the signature exists."""
+        nxt = self.next_leaf_index()
+        cp = self._journal.preview_checkpoint_after(nxt)
+        cp["xmss_public_root"] = self.keypair.root.hex()
+        cp["xmss_leaf_index"] = nxt
+        return cp
 
     def check_anchor(self, anchor: dict) -> None:
         self._journal.reload()

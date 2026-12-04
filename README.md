@@ -8,16 +8,19 @@ a claims registry, and a vault policy / migration engine.
 Pure Python 3.12 standard library. No dependencies, no network
 access, no real keys, nothing is ever broadcast.
 
-> **Status: research implementation - v0.2 prototype.**
-> This is not a production release. It has passed one external
-> review round (score 0.55, NO-SHIP as a serious security
-> product), a full fix round, and its own test suite; a second
-> external review round is pending. The pure-Python crypto is
-> not constant-time and has not been audited. Do not protect
-> real funds with it. The review record, including everything
-> the reviewer found wrong, is in [WAR_ROOM.md](WAR_ROOM.md);
-> the organisation and its ship gates are in
-> [ORG.md](ORG.md).
+> **Status: research implementation - v0.3 prototype.**
+> This is not a production release. External review round 1
+> scored it 0.55 (NO-SHIP as a serious security product);
+> round 2 scored the fixed design 0.76 - SHIP as a public
+> research prototype only - and found real defects in the
+> registry, the depth policy, the migration preconditions
+> and the state checkpoint. Round 3 closed those defects
+> (no new features, by the reviewer's instruction). The
+> pure-Python crypto is not constant-time and has not been
+> audited. Do not protect real funds with it. The review
+> record, including everything the reviewer found wrong, is
+> in [WAR_ROOM.md](WAR_ROOM.md); the organisation and its
+> ship gates are in [ORG.md](ORG.md).
 
 ## Honest scope - read this first
 
@@ -53,17 +56,19 @@ The full threat model is in [SHIELD.md](SHIELD.md).
 
 | Module | What it does |
 |---|---|
-| `shield/wots.py` | WOTS+ one-time signatures (SHA-256, RFC 8391 parameters: n=32, w=16, len=67), incl. digest-mode signing and public-key reconstruction from signatures |
-| `shield/xmss.py` | XMSS (RFC 8391, height 10) - the long-term PQ credential; seat-contributed orchestration integrated with the journal store |
-| `shield/stateful.py` | Stateful key discipline: hash-chained, fsync'd reservation journal, single-writer lock, rollback detection against on-chain state anchors |
+| `shield/wots.py` | WOTS+ one-time signatures (SHA-256, RFC 8391 parameters: n=32, w=16, len=67), incl. digest-mode signing and public-key reconstruction from signatures. The advanced single-use alternative - not the default credential |
+| `shield/xmss.py` | XMSS (XMSS-SHA2_10_256, height 10) - the default long-term PQ credential; seat-contributed orchestration integrated with the journal store; parameter set pinned in the signature wire format |
+| `shield/stateful.py` | Stateful key discipline: hash-chained, fsync'd reservation journal, single-writer lock, rollback/rewrite detection against on-chain state checkpoints (prefix-strict) |
 | `shield/secp256k1.py` | Pure-Python ECDSA + Bitcoin signed-message format (legacy authorisation only; not constant-time) |
 | `shield/scanner.py` | Local quantum-exposure classification of addresses / scripts / descriptors |
 | `shield/commitment.py` | v1 OP_RETURN commitment payloads and unsigned tx templates (superseded by Attestation v2 for new claims) |
-| `shield/attestation.py` | Attestation v2: salted, domain-separated records authorised by BOTH the Bitcoin key (ECDSA) and the PQ key |
-| `shield/registry.py` | Claims registry: deterministic conflict resolution, confirmation-depth gating |
+| `shield/attestation.py` | Attestation v2: salted, domain-separated records authorised by BOTH the Bitcoin key (ECDSA) and the PQ key; complete signer-state checkpoint; ADDRESS_LEVEL and UTXO_LEVEL claim types; strict format validation |
+| `shield/registry.py` | Claims registry: deterministic conflict resolution, staged succession, policy-owned confirmation depth read from a chain observer, network + suite pinning |
 | `shield/succession.py` | Pre-committed key succession: each commitment commits to the next PQ key's hash, so a burned/lost key rotates without reuse |
-| `shield/policy.py` | Protection plans, the migration state machine, and the PQ-COMMITTED / PQ-SPENDABLE capability boundary |
-| `shield/verify.py` | Standalone attestation verifier - bundle + chain anchor only, no signer state |
+| `shield/policy.py` | Protection plans, the migration state machine (transitions take typed evidence, not booleans), and the PQ-COMMITTED / PQ-SPENDABLE capability boundary |
+| `shield/verify.py` | Standalone attestation verifier with named levels (CRYPTOGRAPHIC / ANCHORED / CONFIRMED) - no signer state |
+| `shield/chain.py` | Network identity: genesis-scoped claim references, and the chain-observer adapter confirmation depth is read from |
+| `shield/evidence.py` | Typed evidence objects - the only inputs the policy engine's security transitions accept |
 | `seat_code/` | The external review seat's round-1 code contributions, verbatim, with the integration record |
 
 See also: [SHIELD.md](SHIELD.md) (threat model and limits),
@@ -75,10 +80,30 @@ what is actually new here, stated precisely).
 
 ## How to use it
 
-### 1. WOTS+ signatures (always through the stateful ring)
+### 1. Signatures - XMSS by default
+
+The default persistent credential is **XMSS**: one identity
+(2^10 one-time leaves under a single Merkle root) that can
+sign years of claims. Leaf indices are reserved in the
+stateful journal before signing, so a leaf can never be
+reused - even across a crash.
 
 ```python
 import os
+from shield import xmss
+
+signer = xmss.XMSSSigner("xmss-state.json",
+                         master_seed=os.urandom(32))
+sig = signer.sign(b"my message")
+assert xmss.verify(b"my message", sig, signer.public_key)
+```
+
+**Advanced alternative - WOTS+ (single-use).** A bare WOTS+
+key signs exactly once, ever; it suits one-shot proofs, not a
+standing identity. Always sign through the stateful ring,
+which enforces the one-time discipline:
+
+```python
 from shield.stateful import OneTimeKeyRing
 from shield import wots
 
@@ -88,9 +113,8 @@ assert wots.verify(b"my message", sig, pub_key, pub_seed)
 ring.sign(0, b"another message")   # raises KeyReuseError - always
 ```
 
-Raw `wots.sign()` exists for tests and verification tooling; real
-signing must go through the ring. Reusing a WOTS+ key destroys its
-security - see SHIELD.md.
+Raw `wots.sign()` exists for tests and verification tooling.
+Reusing a WOTS+ key destroys its security - see SHIELD.md.
 
 ### 2. Scan addresses for quantum exposure
 
@@ -161,7 +185,7 @@ emergency migration plan structure.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests    # 60 tests
+python3 -m unittest discover -s tests    # 195 tests
 python3 benchmark.py                     # WOTS+ timing
 ```
 
@@ -174,9 +198,11 @@ appears in source code or documentation.**
 ## Layout
 
 ```
-shield/          the package (wots, stateful, encoding, scanner,
-                 commitment, policy)
+shield/          the package (wots, xmss, stateful, encoding,
+                 scanner, commitment, attestation, registry,
+                 succession, policy, verify, chain, evidence)
 tests/           unittest suite
 benchmark.py     WOTS+ keygen/sign/verify timing
 SHIELD.md        threat model, design, measured numbers, limits
+WAR_ROOM.md      the external review record, rounds 1-3
 ```

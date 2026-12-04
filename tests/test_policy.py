@@ -59,7 +59,7 @@ class TestPolicy(unittest.TestCase):
         self.assertIn("forgeable", ep["honest_limit"])
         entries = ep["plan_data_format"]["entries"]
         self.assertEqual(len(entries), 5)
-        self.assertIn("wots_key_index", entries[0])
+        self.assertIn("pq_credential", entries[0])
 
     def test_render_contains_sections(self):
         text = render_plan(self.plan)

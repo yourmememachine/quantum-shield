@@ -1,10 +1,27 @@
+"""Migration state machine + capability boundary, evidence
+edition (round 2, P0-3): transitions accept typed evidence
+objects issued by the verifying components - never booleans.
+The pre-round-3 tests passed True/False into these
+transitions; that API was the finding."""
+import os
+import tempfile
 import unittest
 
+from shield import attestation as att
+from shield import evidence as ev
+from shield import registry as reg
+from shield import succession as sx
+from shield import wots
 from shield.policy import (
     MigrationTracker, TransitionError, capability_status,
-    protection_plan,
+    consensus_capability_proof, protection_plan,
     UNASSESSED, ASSESSED, ATTESTED, PQREADY, MIGRATING, MIGRATED,
     CONFLICT, FAILED)
+from shield.stateful import OneTimeKeyRing
+
+LEGACY_PRIV = 1
+ADDR = "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
+SEED = b"\x21" * 32
 
 
 class TestCapabilityBoundary(unittest.TestCase):
@@ -14,6 +31,32 @@ class TestCapabilityBoundary(unittest.TestCase):
         self.assertTrue(cap["pq_committed"])
         self.assertFalse(cap["pq_spendable"])
 
+    def test_boolean_assertion_raises(self):
+        """The round-2 defect, as a test: capability_status
+        (True) used to return PQ-SPENDABLE. It now raises -
+        spendability is evidence, not an assertion."""
+        with self.assertRaises(TypeError):
+            capability_status(True)
+
+    def test_no_mainnet_capability_proof_can_be_minted(self):
+        with self.assertRaises(TransitionError):
+            consensus_capability_proof("mainnet", "P2QRH",
+                                       900000)
+        with self.assertRaises(TransitionError):
+            consensus_capability_proof("mainnet", "P2MR", 1)
+
+    def test_evidence_objects_cannot_be_forged_directly(self):
+        with self.assertRaises(TypeError):
+            ev.ConsensusCapabilityProof(
+                network="mainnet", output_type="P2QRH",
+                activation_height=1)
+        with self.assertRaises(TypeError):
+            ev.VerifiedAttestation(
+                claim_reference="00" * 32, anchor="00" * 32,
+                network="mainnet", pq_algorithm="XMSS",
+                succession_ref="00" * 32,
+                claim_type="ADDRESS_LEVEL")
+
     def test_plan_carries_capability(self):
         plan = protection_plan([])
         self.assertIn("capability", plan)
@@ -22,20 +65,73 @@ class TestCapabilityBoundary(unittest.TestCase):
         self.assertFalse(plan["capability"]["pq_spendable"])
 
 
+class _EvidenceWorld:
+    """Real evidence, minted by the real components: a WOTS+
+    attestation bundle, its VerifiedAttestation, a registry
+    ConfirmedRegistryClaim at depth, and a succession proof
+    whose next key matches the record's succession_ref."""
+
+    def __init__(self, tmp):
+        self.ring = OneTimeKeyRing(os.path.join(tmp, "ring.json"),
+                                   SEED)
+        self.record = att.create_record(
+            network="mainnet", address=ADDR,
+            pq_algorithm=att.ALG_WOTS,
+            pq_public_key=self.ring.public_key(0),
+            succession_ref=wots.public_key_hash(
+                self.ring.public_key(1)),
+            signer_state_checkpoint=self.ring
+            .preview_state_checkpoint(0),
+            min_confirmations=6, created_height=100,
+            created_at=1700000000)
+        self.bundle = att.attest_with_ring(
+            self.record, LEGACY_PRIV, self.ring, 0)
+        self.reference = att.claim_reference(self.record).hex()
+        self.attestation_evidence = \
+            att.verify_attestation_evidence(self.bundle)
+        registry = reg.ClaimsRegistry()
+        registry.register(self.bundle, anchor_height=100,
+                          current_height=110)
+        self.claim_evidence = registry.evidence_for(
+            self.reference)
+        link = sx.build_link(
+            wots.public_key_hash(self.ring.public_key(0)),
+            wots.public_key_hash(self.ring.public_key(1)),
+            ADDR, 1700000000, b"\x05" * 16)
+        self.succession_evidence = sx.verify_succession_proof(
+            [link])
+
+
 class TestMigrationStateMachine(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.world = _EvidenceWorld(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
     def _tracker(self):
-        return MigrationTracker("script-hash-ref")
+        return MigrationTracker(self.world.reference)
 
     def _to_attested(self):
         t = self._tracker()
         t.assess({"class": "P2WPKH", "rating": "LOW"})
-        t.attest(True)
+        t.attest(self.world.attestation_evidence)
         return t
 
     def _to_pqready(self):
         t = self._to_attested()
-        t.pq_ready(claim_active=True, succession_committed=True)
+        t.pq_ready(self.world.claim_evidence,
+                   self.world.succession_evidence)
         return t
+
+    def test_world_evidence_is_real(self):
+        self.assertIsInstance(self.world.attestation_evidence,
+                              ev.VerifiedAttestation)
+        self.assertIsInstance(self.world.claim_evidence,
+                              ev.ConfirmedRegistryClaim)
+        self.assertIsInstance(self.world.succession_evidence,
+                              ev.VerifiedSuccessionProof)
 
     def test_happy_path_to_pqready(self):
         t = self._to_pqready()
@@ -53,47 +149,60 @@ class TestMigrationStateMachine(unittest.TestCase):
             t.assess({})
         self.assertEqual(t.state, UNASSESSED)
 
-    def test_attest_requires_validity_and_order(self):
+    def test_attest_requires_evidence_not_boolean(self):
         t = self._tracker()
         with self.assertRaises(TransitionError):
-            t.attest(True)          # not assessed yet
+            t.attest(self.world.attestation_evidence)  # order
         t.assess({"class": "P2PKH", "rating": "LOW"})
-        with self.assertRaises(TransitionError):
-            t.attest(False)         # invalid attestation
-        t.attest(True)
+        for bad in (True, False, None, {"valid": True}, "yes"):
+            with self.assertRaises(TransitionError):
+                t.attest(bad)
+        self.assertEqual(t.state, ASSESSED)
+        t.attest(self.world.attestation_evidence)
         self.assertEqual(t.state, ATTESTED)
 
-    def test_pq_ready_preconditions(self):
+    def test_attest_evidence_for_another_claim_rejected(self):
+        other = MigrationTracker("ab" * 32)
+        other.assess({"class": "P2PKH", "rating": "LOW"})
+        with self.assertRaises(TransitionError):
+            other.attest(self.world.attestation_evidence)
+
+    def test_pq_ready_requires_both_evidences(self):
         t = self._to_attested()
         with self.assertRaises(TransitionError):
-            t.pq_ready(claim_active=False,
-                       succession_committed=True)
+            t.pq_ready(True, True)
         with self.assertRaises(TransitionError):
-            t.pq_ready(claim_active=True,
-                       succession_committed=False)
-        t.pq_ready(claim_active=True, succession_committed=True)
+            t.pq_ready(self.world.claim_evidence, True)
+        with self.assertRaises(TransitionError):
+            t.pq_ready(True, self.world.succession_evidence)
+        with self.assertRaises(TransitionError):
+            t.pq_ready(None, None)
+        t.pq_ready(self.world.claim_evidence,
+                   self.world.succession_evidence)
         self.assertEqual(t.state, PQREADY)
 
     def test_migration_blocked_today(self):
-        """The boundary that must never blur: with no consensus
-        PQ output in existence, MIGRATING is unreachable."""
+        """The boundary that must never blur: with no
+        consensus PQ output in existence, MIGRATING is
+        unreachable - booleans raise, None raises, and the
+        capability minter itself refuses mainnet."""
         t = self._to_pqready()
-        with self.assertRaises(TransitionError):
-            t.begin_migration(pq_consensus_output=False)
+        for bad in (True, False, None, "P2QRH"):
+            with self.assertRaises(TransitionError):
+                t.begin_migration(bad)
         self.assertEqual(t.state, PQREADY)
         self.assertFalse(
             t.report()["capability"]["pq_spendable"])
 
-    def test_full_path_in_a_pq_consensus_world(self):
+    def test_complete_migration_unreachable_without_proof(self):
+        """Because MIGRATING cannot be entered, completion
+        cannot be reached either; and raw depth integers are
+        not evidence in any case."""
         t = self._to_pqready()
-        t.begin_migration(pq_consensus_output=True)
-        self.assertEqual(t.state, MIGRATING)
-        self.assertTrue(
-            t.report()["capability"]["pq_spendable"])
         with self.assertRaises(TransitionError):
-            t.complete_migration(depth=3, required_depth=6)
-        t.complete_migration(depth=6, required_depth=6)
-        self.assertEqual(t.state, MIGRATED)
+            t.complete_migration(True)
+        with self.assertRaises(TransitionError):
+            t.complete_migration(6)
 
     def test_conflict_and_fail_states(self):
         t = self._to_attested()

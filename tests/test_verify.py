@@ -24,8 +24,8 @@ class TestStandaloneVerifier(unittest.TestCase):
             pq_public_key=self.ring.public_key(0),
             succession_ref=wots.public_key_hash(
                 self.ring.public_key(1)),
-            signer_state_digest=bytes.fromhex(
-                self.ring.preview_state_anchor(0)["digest"]),
+            signer_state_checkpoint=self.ring
+            .preview_state_checkpoint(0),
             min_confirmations=6, created_height=100,
             created_at=1700000000)
         self.bundle = att.attest_with_ring(record, LEGACY_PRIV,

@@ -27,8 +27,8 @@ def _bundle(tmp, address=ADDR, seed=SEED, ring_name="ring.json"):
         pq_algorithm=att.ALG_WOTS,
         pq_public_key=ring.public_key(0),
         succession_ref=wots.public_key_hash(ring.public_key(1)),
-        signer_state_digest=bytes.fromhex(
-            ring.preview_state_anchor(0)["digest"]),
+        signer_state_checkpoint=ring.preview_state_checkpoint(
+            0),
         min_confirmations=6, created_height=100,
         created_at=1700000000)
     return att.attest_with_ring(record, LEGACY_PRIV, ring, 0)
@@ -55,7 +55,13 @@ class TestFieldMutationReplay(unittest.TestCase):
             "pq_public_key": "00" * 64,
             "pq_key_hash": "00" * 32,
             "succession_ref": "11" * 32,
-            "signer_state_digest": "22" * 32,
+            "signer_state_checkpoint": {
+                "journal_entry_count": 1,
+                "journal_head_hash": "22" * 32,
+                "state_anchor_digest": "33" * 32,
+                "xmss_public_root": "00" * 32,
+                "xmss_leaf_index": -1,
+            },
             "salt": "33" * 32,
             "created_height": 101,
             "min_confirmations": 1,

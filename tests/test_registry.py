@@ -32,8 +32,8 @@ def ring_bundle(tmp, seed_byte, succession_ref=None, index=0):
         network="mainnet", address=ADDR, pq_algorithm=att.ALG_WOTS,
         pq_public_key=ring.public_key(index),
         succession_ref=succession_ref,
-        signer_state_digest=bytes.fromhex(
-            ring.preview_state_anchor(index)["digest"]),
+        signer_state_checkpoint=ring.preview_state_checkpoint(
+            index),
         min_confirmations=6, created_height=100,
         created_at=1700000000)
     return att.attest_with_ring(record, LEGACY_PRIV, ring, index)
@@ -49,8 +49,7 @@ def xmss_bundle(tmp, tag, signer=None):
         network="mainnet", address=ADDR, pq_algorithm=att.ALG_XMSS,
         pq_public_key=signer.public_key,
         succession_ref=b"\x00" * 32,
-        signer_state_digest=bytes.fromhex(
-            signer.preview_state_anchor()["digest"]),
+        signer_state_checkpoint=signer.preview_state_checkpoint(),
         min_confirmations=6, created_height=100,
         created_at=1700000000)
     return att.attest_with_xmss(record, LEGACY_PRIV, signer)
@@ -95,8 +94,8 @@ class TestRegistry(unittest.TestCase):
             pq_public_key=ring.public_key(0),
             succession_ref=wots.public_key_hash(
                 ring.public_key(1)),
-            signer_state_digest=bytes.fromhex(
-                ring.preview_state_anchor(0)["digest"]),
+            signer_state_checkpoint=ring.preview_state_checkpoint(
+                0),
             min_confirmations=6, created_height=100,
             created_at=1700000000)
         bundle = att.attest_with_ring(record, 2, ring, 0)  # wrong key
@@ -121,8 +120,8 @@ class TestRegistry(unittest.TestCase):
             pq_public_key=ring_b.public_key(0),
             succession_ref=wots.public_key_hash(
                 ring_b.public_key(1)),
-            signer_state_digest=bytes.fromhex(
-                ring_b.preview_state_anchor(0)["digest"]),
+            signer_state_checkpoint=ring_b.preview_state_checkpoint(
+                0),
             min_confirmations=6, created_height=120,
             created_at=1700000100)
         second = att.attest_with_ring(record_b, LEGACY_PRIV,

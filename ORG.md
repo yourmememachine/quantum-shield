@@ -64,8 +64,19 @@ Titles below are roles, not people.
   security product. Core hit: a bare hash commitment proved
   no control of the address it claimed. Full report and
   sub-scores in WAR_ROOM.md.
-* **Fix round in progress** - authenticated Attestation v2,
-  XMSS as the long-term credential, rollback-resistant key
-  state, deterministic conflict resolution, migration state
-  machine, and a standalone verifier. Push is gated on
-  Manager round 2 and CEO verification.
+* **Fix round shipped as v0.2** - authenticated Attestation
+  v2, XMSS as the long-term credential, rollback-resistant
+  key state, deterministic conflict resolution, migration
+  state machine, and a standalone verifier (151/151 tests).
+* **Manager round 2: 0.76 / 1.00 - SHIP as a public research
+  prototype only**, with P0/P1 security findings (registry
+  succession, depth policy, boolean migration
+  preconditions, incomplete state checkpoint). Full record
+  in WAR_ROOM.md.
+* **Round 3 (security closure) complete** - the round-2
+  findings fixed with no new features: staged succession,
+  policy-owned observer-read depth, evidence-based
+  migration transitions, complete prefix-checked state
+  checkpoints, levelled verification, network scoping,
+  UTXO-level claims, strict format validation. Awaiting CEO
+  verification and the round-4 re-review.

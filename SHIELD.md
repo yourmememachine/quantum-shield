@@ -62,21 +62,39 @@ change addresses, and fees that confirm quickly).
    2,144 bytes. The module also exposes digest-mode signing and
    public-key reconstruction from a signature - the operation an
    XMSS verifier needs.
-2. **XMSS** (`shield/xmss.py`): the long-term PQ credential -
-   1,024 WOTS+ leaves under one Merkle root (RFC 8391, height
-   10), with H_msg randomisation and masked tree hashing. The
-   orchestration was contributed by the external review seat
-   and integrated with our WOTS+ adapter and journal store
-   (see WAR_ROOM.md). Bare WOTS+ remains for single-use proofs.
+2. **XMSS** (`shield/xmss.py`): the default long-term PQ
+   credential - 1,024 WOTS+ leaves under one Merkle root
+   (height 10), with H_msg randomisation and masked tree
+   hashing. Every signature carries the exact parameter-set
+   identifier (XMSS-SHA2_10_256) in its wire format; a
+   signature under any other parameter set is rejected at
+   the header. The orchestration was contributed by the
+   external review seat and integrated with our WOTS+
+   adapter and journal store (see WAR_ROOM.md). Bare WOTS+
+   remains, labelled as what it is: an advanced single-use
+   alternative. Evidence status, stated precisely: the
+   parameters match the RFC 8391 XMSS-SHA2_10_256 set and
+   are pinned by tests; correctness rests on sign/verify
+   round-trips, tamper rejection, and byte-level agreement
+   with the seat's independent implementation - NOT on the
+   RFC's printed test vectors, which are not reproduced
+   here, so RFC conformance is not claimed beyond that
+   evidence.
 3. **Stateful discipline** (`shield/stateful.py`): one-time
    keys are reserved through a hash-chained, fsync'd
    write-ahead journal under a single-writer lock, **before**
    signing (fail-closed: a crash burns a key, it never reuses
-   one). The journal's head digest and entry count form a
-   state anchor that is embedded in attestations; opening a
-   ring whose journal sits below an anchored high-water mark
-   - exactly what restoring an old backup produces - fails
-   closed with a rollback error.
+   one; journal creation itself fails closed if the
+   directory fsync fails - no silent durability). The
+   journal's entry count, head hash and anchor digest -
+   together with the XMSS root and leaf index - form the
+   complete **signer-state checkpoint** embedded in
+   attestations. Checking a journal against a checkpoint
+   compares the historical PREFIX at the checkpoint's entry
+   count: a restored old backup (too few entries) fails
+   closed with a rollback error, and a rewritten journal
+   that recomputes its own chain over different reservations
+   fails too, however long it has grown.
 4. **Exposure scanner** (`shield/scanner.py`): local base58check /
    bech32 / bech32m decoding plus script and descriptor
    classification, mapped to Bitcoin Core's own output types
@@ -92,21 +110,48 @@ change addresses, and fees that confirm quickly).
    about control - anyone could commit anyone's address. V2 is
    a canonical, versioned, domain-separated record carrying
    the scriptPubKey reference, the PQ key, a succession
-   reference, the signer-state digest, policy fields, and a
-   random 256-bit salt (the anchor is a *hiding* commitment;
-   the preimage stays off-chain until reveal). Only the
-   32-byte anchor goes on-chain. Two authorisations sign the
-   anchor, and a claim is valid only if **both** verify: an
-   ECDSA signature by the Bitcoin spending key (Bitcoin
-   signed-message format, `shield/secp256k1.py`) and a PQ
-   proof of possession.
+   reference, the complete signer-state checkpoint, policy
+   fields, and a random 256-bit salt (the anchor is a *hiding*
+   commitment; the preimage stays off-chain until reveal).
+   Only the 32-byte anchor goes on-chain. Two authorisations
+   sign the anchor, and a claim is valid only if **both**
+   verify: an ECDSA signature by the Bitcoin spending key
+   (Bitcoin signed-message format, `shield/secp256k1.py`) and
+   a PQ proof of possession. Verification is strict before it
+   is cryptographic: every field length and range is a format
+   invariant, and a correctly-signed record that violates one
+   (a short salt, a zero confirmation count) fails. Claims
+   are typed. **ADDRESS_LEVEL** binds the PQ key to a
+   script/address: it speaks for any output paying to that
+   script and establishes nothing about any specific coin.
+   **UTXO_LEVEL** additionally binds one specific outpoint
+   (txid:vout) and the network's genesis hash via the claim
+   reference: it speaks for that output only, and goes stale
+   for any successor output when the coin is spent - the
+   spend creates a new outpoint, which needs its own
+   attestation. Claim references are network-scoped
+   (H(genesis hash || scriptPubKey), `shield/chain.py`), so
+   claims never collide across networks.
 6. **Claims registry** (`shield/registry.py`): deterministic
    conflict rules. An invalid claim is rejected outright. A
    competing claim takes over only via the pre-committed
    succession chain, or as a same-identity refresh; anything
    else is CONTESTED and never silently replaces the standing
-   claim. Claims become ACTIVE only at a configurable
-   confirmation depth; a depth drop suspends them.
+   claim. Takeover is **staged**: the successor registers as
+   pending and is promoted only when its OWN confirmation
+   depth is reached, atomically superseding the old claim;
+   if a promoted successor loses depth to a reorg, the
+   predecessor is restored when it still meets its own
+   threshold - at every height, exactly the best-confirmed
+   authorised claim stands. Depth is **policy, not claimant
+   input**: the registry is configured with a positive
+   minimum (a record may demand more, never less), and in
+   the security path heights and anchor inclusions come from
+   a chain observer (`shield/chain.py`), never from integers
+   a claimant supplies. The registry is also pinned - one
+   network, one explicit accepted-algorithm set, both from
+   local configuration; a bundle cannot choose the network
+   or suite it is judged under.
 7. **Key succession** (`shield/succession.py`): every claim
    pre-commits to the hash of the next PQ key, forming a
    verifiable chain. A burned or lost key rotates to the
@@ -115,18 +160,31 @@ change addresses, and fees that confirm quickly).
    (`shield/policy.py`): stay / sweep / inspect decisions, the
    standing rules, an emergency migration plan structure, and
    the lifecycle Unassessed, Assessed, Attested, PQReady,
-   Migrating, Migrated (plus Conflict / Failed), each
-   transition gated on cryptographic preconditions. Every plan
+   Migrating, Migrated (plus Conflict / Failed). Transitions
+   take **typed evidence, not booleans** (`shield/evidence.py`):
+   each evidence object can only be minted by the component
+   that performed the verification, and is checked for naming
+   this claim before it moves the tracker. Every plan
    and report carries the capability boundary in writing:
    **PQ-COMMITTED** (evidence exists - true today) is not
    **PQ-SPENDABLE** (spending under PQ authorisation -
-   requires Bitcoin consensus support; false today, and the
-   Migrating transition is unreachable until it exists).
+   requires Bitcoin consensus support; false today. It is
+   established only by a ConsensusCapabilityProof, and no
+   code path in this package can mint one for mainnet,
+   because no PQ output type has activated - the Migrating
+   transition is unreachable until one does).
 9. **Standalone verifier** (`shield/verify.py`): validates a
-   bundle using only the bundle and the chain anchor - no
-   signer state, no registry, no database. The verifier pins
-   the PQ suite out of band; a bundle cannot select the
-   algorithm it is verified under.
+   bundle using only the bundle and chain data - no signer
+   state, no registry, no database. Verification is
+   **levelled**, and every result names its level:
+   CRYPTOGRAPHIC (the bundle is internally genuine),
+   ANCHORED (a supplied chain anchor matches), CONFIRMED
+   (a chain observer sees the anchor in a block at the
+   required depth, where the verifier enforces its own
+   positive minimum). Nothing returns an unqualified VALID
+   for a bundle that was never anchored. The verifier pins
+   the PQ suite and the network out of band; a bundle cannot
+   select the algorithm or network it is verified under.
 
 ### What an attestation proves - precisely
 
@@ -157,9 +215,10 @@ announced or demonstrated:
    (P2PK, P2MS, P2TR, spent-from); every spend from them is a
    race.
 3. **Verify credentials** - re-run the standalone verifier
-   over every attestation bundle against its chain anchor;
-   confirm signer state against the anchored state digests
-   (rollback check) before trusting any PQ key.
+   over every attestation bundle at the CONFIRMED level
+   against its chain anchor; confirm signer state against
+   the anchored state checkpoints (rollback / rewrite check)
+   before trusting any PQ key.
 4. **Prioritise exposed outputs** - sweep in value order to
    fresh hash-protected addresses with next-block fees; the
    pre-signed emergency plan (policy engine) is the checklist.
@@ -195,10 +254,13 @@ a few thousand SHA-256 compressions per operation.
 
 ## Limits - stated plainly
 
-* **Status: research implementation (v0.2 prototype).** The
-  pure-Python cryptography is not constant-time, the package
-  has had one external review round (0.55) plus this fix
-  round - not an audit - and it must not protect real funds.
+* **Status: research implementation (v0.3 prototype).** The
+  pure-Python cryptography is not constant-time; the package
+  has had two external review rounds (0.55, then 0.76 - ship
+  as a research prototype only) plus two fix rounds - not an
+  audit - and it must not protect real funds. The round-3
+  record revision is wire-incompatible with earlier bundles:
+  they fail strict format validation and are rejected.
 * This layer cannot change Bitcoin's consensus rules. Nothing
   here makes an on-chain spend quantum-resistant; spends are
   still ECDSA/Schnorr until Bitcoin adopts post-quantum outputs.

@@ -16,8 +16,11 @@ the structure of a pre-signed emergency migration plan.
 
 from __future__ import annotations
 
+from . import evidence as ev
+
 __all__ = ["protection_plan", "render_plan",
            "emergency_migration_plan", "capability_status",
+           "consensus_capability_proof",
            "MigrationTracker", "TransitionError",
            "UNASSESSED", "ASSESSED", "ATTESTED", "PQREADY",
            "MIGRATING", "MIGRATED", "CONFLICT", "FAILED"]
@@ -34,17 +37,75 @@ __all__ = ["protection_plan", "render_plan",
 #     authorisation. Requires Bitcoin consensus support for a
 #     PQ output type. False today; becomes true only if/when a
 #     PQ output activates (e.g. a BIP-360-class soft fork).
+#
+# Round 2, P0-3: this boundary used to be a boolean parameter,
+# which meant any caller could simply assert it. It is now an
+# evidence object (shield.evidence.ConsensusCapabilityProof)
+# that only a consensus-capability check can mint - and the
+# activation table below is EMPTY, so no such proof can be
+# minted for any network, mainnet included, by any code path
+# in this package today. Adding an entry is a deliberate code
+# change gated on a real activation, not a runtime input.
 
-def capability_status(pq_spendable: bool = False) -> dict:
+_ACTIVATED_PQ_OUTPUTS = {
+    # (network, output_type) -> activation height.
+    # EMPTY as of this writing: no post-quantum output type
+    # has activated on any Bitcoin network. BIP-360 (P2QRH /
+    # P2MR) is a draft proposal, not an activation.
+}
+
+
+def consensus_capability_proof(network: str, output_type: str,
+                               activation_height: int):
+    """Mint a ConsensusCapabilityProof - IF the named output
+    type has actually activated on the named network per the
+    activation table. Raises TransitionError otherwise. For
+    mainnet today this ALWAYS raises: there is no path from
+    this function to a proof, and therefore no path to
+    PQ-SPENDABLE, until a real activation is recorded here."""
+    key = (network, output_type)
+    if key not in _ACTIVATED_PQ_OUTPUTS:
+        raise TransitionError(
+            "no post-quantum output type %r has activated on "
+            "%s; PQ-SPENDABLE cannot be established"
+            % (output_type, network))
+    if int(activation_height) != _ACTIVATED_PQ_OUTPUTS[key]:
+        raise TransitionError(
+            "activation height mismatch for %r on %s"
+            % (output_type, network))
+    return ev.ConsensusCapabilityProof._mint(
+        network=network, output_type=output_type,
+        activation_height=int(activation_height))
+
+
+def capability_status(capability_proof=None) -> dict:
+    """The capability boundary for a plan or report. Without
+    a ConsensusCapabilityProof the answer is PQ-COMMITTED /
+    pq_spendable False - always. A non-proof argument is a
+    programming error and raises: silently treating True as
+    spendable was the round-2 defect."""
+    if capability_proof is not None and not isinstance(
+            capability_proof, ev.ConsensusCapabilityProof):
+        raise TypeError(
+            "capability_status requires a "
+            "ConsensusCapabilityProof (shield.evidence), not "
+            "%r - PQ-SPENDABLE is established by evidence, "
+            "never asserted by a caller"
+            % type(capability_proof).__name__)
+    spendable = capability_proof is not None
     return {
-        "capability": "PQ-SPENDABLE" if pq_spendable
+        "capability": "PQ-SPENDABLE" if spendable
                       else "PQ-COMMITTED",
         "pq_committed": True,
-        "pq_spendable": bool(pq_spendable),
+        "pq_spendable": spendable,
         "pq_spendable_note": (
             "Bitcoin consensus recognises a post-quantum spend "
-            "condition for this output."
-            if pq_spendable else
+            "condition for this output (%s on %s, activated "
+            "at height %d)."
+            % (capability_proof.output_type,
+               capability_proof.network,
+               capability_proof.activation_height)
+            if spendable else
             "Bitcoin consensus does not currently recognise any "
             "post-quantum spend condition. Everything in this "
             "system is evidence and preparation (PQ-COMMITTED), "
@@ -70,25 +131,36 @@ class TransitionError(Exception):
 
 
 class MigrationTracker:
-    """Per-output migration lifecycle with explicit
-    preconditions per transition:
+    """Per-output migration lifecycle whose transitions take
+    EVIDENCE, not booleans (round 2, P0-3):
 
     UNASSESSED --assess(scanner result)--> ASSESSED
-    ASSESSED   --attest(valid attestation)--> ATTESTED
-    ATTESTED   --pq_ready(claim ACTIVE + succession committed)-->
-                 PQREADY
-    PQREADY    --begin_migration(consensus PQ output exists)-->
-                 MIGRATING        [impossible today, by design]
-    MIGRATING  --complete(depth >= required)--> MIGRATED
+    ASSESSED   --attest(VerifiedAttestation)--> ATTESTED
+    ATTESTED   --pq_ready(ConfirmedRegistryClaim +
+                 VerifiedSuccessionProof)--> PQREADY
+    PQREADY    --begin_migration(ConsensusCapabilityProof)-->
+                 MIGRATING        [impossible today, by design:
+                                   no such proof can be minted]
+    MIGRATING  --complete(ConfirmedMigrationTransaction)-->
+                 MIGRATED
     any non-terminal state --flag_conflict--> CONFLICT
     any state  --fail--> FAILED
+
+    Every evidence object is checked for type AND for
+    belonging to THIS tracker's reference: evidence about a
+    different claim does not move this tracker. Passing True,
+    a dict, or a forged/wrong-type object raises
+    TransitionError.
     """
 
-    def __init__(self, reference: str):
+    def __init__(self, reference: str, network: str = "mainnet"):
         self.reference = reference
+        self.network = network
         self.state = UNASSESSED
         self.history = []
-        self._pq_spendable = False
+        self._capability_proof = None
+        self._attest_evidence = None
+        self._required_depth = None
 
     def _go(self, new_state, note):
         self.history.append(
@@ -113,48 +185,98 @@ class MigrationTracker:
                  % (scanner_result["class"],
                     scanner_result.get("rating")))
 
-    def attest(self, attestation_valid: bool):
+    def attest(self, attestation_evidence):
         self._require(ASSESSED)
-        if attestation_valid is not True:
+        if not isinstance(attestation_evidence,
+                          ev.VerifiedAttestation):
             raise TransitionError(
-                "attest requires a cryptographically valid "
-                "Attestation v2 bundle")
-        self._go(ATTESTED, "valid attestation anchored")
+                "attest requires a VerifiedAttestation issued "
+                "by shield.attestation's verifier - not a "
+                "boolean, not a caller's assertion")
+        if attestation_evidence.claim_reference != self.reference:
+            raise TransitionError(
+                "attestation evidence is for a different claim "
+                "reference")
+        if attestation_evidence.network != self.network:
+            raise TransitionError(
+                "attestation evidence is for network %r, this "
+                "tracker is %r"
+                % (attestation_evidence.network, self.network))
+        self._attest_evidence = attestation_evidence
+        self._go(ATTESTED, "valid attestation anchored "
+                           "(anchor %s...)"
+                 % attestation_evidence.anchor[:16])
 
-    def pq_ready(self, claim_active: bool,
-                 succession_committed: bool):
+    def pq_ready(self, claim_evidence, succession_evidence):
         self._require(ATTESTED)
-        if claim_active is not True:
+        if not isinstance(claim_evidence,
+                          ev.ConfirmedRegistryClaim):
             raise TransitionError(
-                "PQREADY requires the claim to be ACTIVE in the "
-                "registry (confirmation depth reached)")
-        if succession_committed is not True:
+                "PQREADY requires a ConfirmedRegistryClaim "
+                "issued by the claims registry for an ACTIVE "
+                "claim - not a boolean")
+        if claim_evidence.claim_reference != self.reference:
             raise TransitionError(
-                "PQREADY requires a pre-committed succession "
-                "reference, so the PQ identity can rotate "
-                "without trust")
-        self._go(PQREADY, "claim active, succession committed")
+                "registry evidence is for a different claim "
+                "reference")
+        if claim_evidence.anchor != self._attest_evidence.anchor:
+            raise TransitionError(
+                "registry evidence names a different anchor "
+                "than the attested bundle")
+        if not isinstance(succession_evidence,
+                          ev.VerifiedSuccessionProof):
+            raise TransitionError(
+                "PQREADY requires a VerifiedSuccessionProof "
+                "issued by shield.succession's chain verifier "
+                "- not a boolean")
+        if succession_evidence.next_pq_hash \
+                != self._attest_evidence.succession_ref:
+            raise TransitionError(
+                "succession proof's pre-committed next key "
+                "does not match the attested record's "
+                "succession reference")
+        self._required_depth = claim_evidence.required_depth
+        self._go(PQREADY, "claim active at depth %d, "
+                          "succession committed"
+                 % claim_evidence.depth)
 
-    def begin_migration(self, pq_consensus_output: bool):
+    def begin_migration(self, capability_proof):
         self._require(PQREADY)
-        if pq_consensus_output is not True:
+        if not isinstance(capability_proof,
+                          ev.ConsensusCapabilityProof):
             raise TransitionError(
-                "MIGRATING requires a consensus-recognised "
-                "post-quantum output type (PQ-SPENDABLE). None "
-                "exists on Bitcoin today; the output stays "
-                "PQ-COMMITTED.")
-        self._pq_spendable = True
+                "MIGRATING requires a ConsensusCapabilityProof "
+                "(PQ-SPENDABLE established by a consensus "
+                "activation). None can be minted for any "
+                "network today; the output stays PQ-COMMITTED.")
+        if capability_proof.network != self.network:
+            raise TransitionError(
+                "capability proof is for network %r, this "
+                "tracker is %r"
+                % (capability_proof.network, self.network))
+        self._capability_proof = capability_proof
         self._go(MIGRATING,
-                 "consensus PQ output available; migration begun")
+                 "consensus PQ output %r available on %s; "
+                 "migration begun"
+                 % (capability_proof.output_type,
+                    capability_proof.network))
 
-    def complete_migration(self, depth: int, required_depth: int):
+    def complete_migration(self, tx_evidence):
         self._require(MIGRATING)
-        if int(depth) < int(required_depth):
+        if not isinstance(tx_evidence,
+                          ev.ConfirmedMigrationTransaction):
+            raise TransitionError(
+                "complete requires a "
+                "ConfirmedMigrationTransaction issued by a "
+                "chain observer - not caller-supplied depths")
+        if tx_evidence.depth < self._required_depth:
             raise TransitionError(
                 "migration transaction depth %d below required "
-                "%d" % (depth, required_depth))
-        self._go(MIGRATED, "migration confirmed at depth %d"
-                 % depth)
+                "%d" % (tx_evidence.depth, self._required_depth))
+        self._go(MIGRATED, "migration confirmed at depth %d "
+                           "(block %s)"
+                 % (tx_evidence.depth,
+                    tx_evidence.block_hash[:16]))
 
     def flag_conflict(self, reason: str):
         self._require(UNASSESSED, ASSESSED, ATTESTED, PQREADY,
@@ -168,7 +290,8 @@ class MigrationTracker:
         return {
             "reference": self.reference,
             "state": self.state,
-            "capability": capability_status(self._pq_spendable),
+            "capability": capability_status(
+                self._capability_proof),
             "history": list(self.history),
         }
 
@@ -178,17 +301,25 @@ STANDING_RULES = [
     "behind an exposed key.",
     "Keep coins in hash-protected outputs (P2PKH / P2WPKH, fresh and "
     "never spent-from) until Bitcoin adopts post-quantum outputs.",
-    "Anchor a post-quantum (WOTS+) commitment for every address "
+    "Anchor a post-quantum commitment for every address "
     "holding a material balance, while ECDSA is still safe - the "
-    "commitment is only credible if it predates a quantum break.",
+    "commitment is only credible if it predates a quantum break. "
+    "The default persistent credential is XMSS (many-time, one "
+    "identity for years of claims). WOTS+ is an advanced "
+    "single-use alternative - one key, one signature, ever - "
+    "appropriate for one-shot proofs, not for a standing "
+    "identity.",
     "Spend-window warning: spending from a hash-protected address "
     "exposes its public key in the mempool until the transaction "
     "confirms (and forever on-chain afterwards for that key). Plan "
     "fees so the spend confirms quickly, sweep the FULL balance, "
     "and send change to a fresh address - never back to the source.",
-    "Keep the WOTS+ state file backed up with the seed. Losing the "
-    "state file risks one-time-key reuse; reusing a WOTS+ key "
-    "destroys its security. If state is lost, retire the ring.",
+    "Keep the PQ signer state (the XMSS reservation journal; "
+    "for WOTS+ rings, the ring state file) backed up with the "
+    "seed. Losing signer state risks one-time-key reuse; "
+    "reusing a one-time key destroys its security. If state "
+    "is lost, retire the credential and rotate via the "
+    "succession chain.",
     "Keep commitment payloads (off-chain) backed up in at least two "
     "places: the on-chain OP_RETURN hash is useless without the "
     "payload it commits to.",
@@ -273,8 +404,9 @@ def emergency_migration_plan(results) -> dict:
             "2. Sweep P2PK / P2TR / spent-from outputs to the fresh "
             "destinations listed in the plan data (below), highest "
             "value first, with fees set for next-block confirmation.",
-            "3. Publish / refresh WOTS+ commitments for every new "
-            "destination address.",
+            "3. Publish / refresh PQ commitments (XMSS by "
+            "default; WOTS+ only as a single-use alternative) "
+            "for every new destination address.",
             "4. Monitor confirmations; treat any competing spend of "
             "an exposed output as an active attack.",
             "5. When Bitcoin adopts post-quantum outputs (for "
@@ -290,14 +422,17 @@ def emergency_migration_plan(results) -> dict:
                                       "plan time, recorded here>",
                  "commitment_payload_file": "<file name holding "
                                             "the off-chain payload>",
-                 "wots_key_index": "<integer index in the key "
-                                   "ring>"}
+                 "pq_credential": "<XMSS public root (default "
+                                  "persistent credential), or a "
+                                  "WOTS+ ring index for the "
+                                  "single-use alternative>"}
                 for a in addresses
             ],
         },
         "documents_to_keep": [
             "this plan, printed, with the seed backup",
-            "WOTS+ key ring state file backup (see rules)",
+            "PQ signer state backup - XMSS reservation journal "
+            "or WOTS+ key ring state file (see rules)",
             "commitment payloads for every anchored address",
             "scanner report the plan was generated from",
         ],

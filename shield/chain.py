@@ -137,7 +137,9 @@ class StaticChainObserver:
             self.add_outpoint(txid, int(vout),
                               spent=fact.get("spent", False),
                               height=fact.get("height"),
-                              block_hash=fact.get("block_hash"))
+                              block_hash=fact.get("block_hash"),
+                              script_pubkey=fact.get(
+                                  "script_pubkey"))
 
     # -- observer protocol --
     def current_height(self) -> int:
@@ -159,16 +161,22 @@ class StaticChainObserver:
 
     def outpoint_observation(self, txid: str, vout: int):
         """The observer's fact about one outpoint: whether
-        the creating transaction is observed in a block, and
-        whether the outpoint is spent. None = not observed
-        at all (existence unconfirmed)."""
+        the creating transaction is observed in a block,
+        whether the outpoint is spent, and the output's
+        actual scriptPubKey (hex) as observed on-chain.
+        None = not observed at all (existence unconfirmed).
+        ``script_pubkey`` is None only when the fact source
+        did not record it - consumers binding a claim to the
+        output must treat a missing script as unbound, never
+        as a match."""
         fact = self._outpoints.get("%s:%d" % (txid, int(vout)))
         if fact is None:
             return None
         return {"txid": txid, "vout": int(vout), "exists": True,
                 "spent": fact["spent"],
                 "block_height": fact["height"],
-                "block_hash": fact["block_hash"]}
+                "block_hash": fact["block_hash"],
+                "script_pubkey": fact["script_pubkey"]}
 
     # -- fact supply (the caller's side of the adapter) --
     def set_height(self, height: int) -> None:
@@ -192,10 +200,12 @@ class StaticChainObserver:
 
     def add_outpoint(self, txid: str, vout: int,
                      spent: bool = False, height: int = None,
-                     block_hash: str = None) -> None:
+                     block_hash: str = None,
+                     script_pubkey: str = None) -> None:
         self._outpoints["%s:%d" % (txid, int(vout))] = {
             "spent": bool(spent), "height": height,
-            "block_hash": block_hash}
+            "block_hash": block_hash,
+            "script_pubkey": script_pubkey}
 
     def remove_outpoint(self, txid: str, vout: int) -> None:
         self._outpoints.pop("%s:%d" % (txid, int(vout)), None)
@@ -250,7 +260,8 @@ class CoreObserver:
     observer uses three calls: ``getblockhash`` (genesis
     check), ``getblockcount`` (tip height),
     ``getrawtransaction`` (verbose; transaction existence,
-    block inclusion, OP_RETURN payload, inputs/outputs) and
+    block inclusion, OP_RETURN payload, inputs/outputs -
+    including each output's actual scriptPubKey) and
     ``gettxout`` (outpoint unspent check).
 
     Construction verifies the node's genesis block hash
@@ -339,10 +350,25 @@ class CoreObserver:
         height = None
         if confirmations >= 1:
             height = self.current_height() - confirmations + 1
+        # The output's actual scriptPubKey, read from the
+        # chain - never from a claim about it. The creating
+        # transaction's output list is authoritative and
+        # covers spent outputs too (gettxout returns nothing
+        # for those); gettxout's own scriptPubKey is the
+        # fallback for an unspent output.
+        script_pubkey = None
+        outputs = tx.get("vout", [])
+        if 0 <= int(vout) < len(outputs):
+            script_pubkey = outputs[int(vout)].get(
+                "scriptPubKey", {}).get("hex")
+        if script_pubkey is None and isinstance(unspent, dict):
+            script_pubkey = unspent.get(
+                "scriptPubKey", {}).get("hex")
         return {"txid": txid, "vout": int(vout), "exists": True,
                 "spent": unspent is None,
                 "block_height": height,
-                "block_hash": tx.get("blockhash")}
+                "block_hash": tx.get("blockhash"),
+                "script_pubkey": script_pubkey}
 
     # -- evidence issuance --
     def confirm_migration(self, txid: str, required_depth: int,

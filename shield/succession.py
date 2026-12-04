@@ -130,7 +130,8 @@ def verify_chain(payloads) -> bool:
 
 def verify_succession_proof(payloads, rotations,
                             attestation_bundle, observer,
-                            anchor_txids, network=None):
+                            anchor_txids, network=None,
+                            min_confirmations=1):
     """Full succession verification, returning typed evidence
     (shield.evidence.VerifiedSuccessionProof) on success and
     None on failure.
@@ -155,7 +156,11 @@ def verify_succession_proof(payloads, rotations,
     * one anchor transaction per link (``anchor_txids``,
       parallel), each observed in a block by ``observer``
       carrying exactly that link's hash, on the expected
-      network.
+      network, at a depth at or beyond the confirmation
+      floor - the max of the verifier's own positive
+      ``min_confirmations`` and the attestation record's
+      requested depth. Presence in a block, without depth,
+      does not issue a proof.
 
     Issuance goes through
     shield.evidence.issue_verified_succession_proof, which
@@ -164,10 +169,15 @@ def verify_succession_proof(payloads, rotations,
     genesis hash, claim reference, original attestation
     anchor, head link hash, current and next PQ key hashes,
     address and script - so a consumer compares the whole
-    identity, not one field."""
+    identity, not one field. It also carries each link's
+    anchor transaction, anchor hash and observed depth,
+    plus the floor applied, so the anchors can be
+    re-observed and the floor re-checked at decision
+    time."""
     return evidence.issue_verified_succession_proof(
         payloads, rotations, attestation_bundle, observer,
-        anchor_txids, network=network)
+        anchor_txids, network=network,
+        min_confirmations=min_confirmations)
 
 
 def verify_rotation(new_payload: bytes, signature: bytes,

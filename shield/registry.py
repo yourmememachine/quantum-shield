@@ -81,12 +81,30 @@ rejected outright, it never enters the registry). Then:
   stored, the standing claim is flagged, and neither silently
   replaces the other.
 
+**Authenticated history.** The registry's decisions are a
+deterministic function of its input history, and
+``rebuild`` replays that history from an export. An export
+is data, and data can be edited: a replayed history that
+was quietly rewritten would rebuild a different registry
+with no sign of the edit. The event log is therefore
+hash-chained, the way the signer journals in this package
+chain their entries: every event carries a sequence
+number, the hash of the previous event, and its own hash
+over both plus its content. ``export_state`` records the
+chain's head hash and event count alongside the log, and
+``rebuild`` verifies the whole chain - sequence, links,
+head - BEFORE replaying anything, rejecting a tampered,
+reordered, truncated or extended history outright.
+
 The registry is an evidence bookkeeper, not a consensus
 mechanism: it confers no spending rights (see the capability
 boundary in shield.policy).
 """
 
 from __future__ import annotations
+
+import hashlib
+import json
 
 from . import attestation as att
 from . import evidence as ev
@@ -113,6 +131,97 @@ MAX_POLICY_DEPTH = 100_000
 
 class InvalidClaimError(ValueError):
     """Raised when a bundle fails validation or pinning."""
+
+
+# ---- event-log authentication ----
+#
+# Each recorded event is chained to its predecessor:
+# event_hash = SHA256(domain || seq (8B BE) || prev_hash ||
+# canonical JSON of the event's content). The genesis
+# prev_hash is 32 zero bytes. Verification re-walks the
+# whole chain; any edit, swap, deletion or insertion breaks
+# a link, the sequence, or the exported head/count.
+
+_EVENT_DOMAIN = b"QS-REGISTRY-EVENT-V1"
+_EVENT_GENESIS = "00" * 32
+_EVENT_CHAIN_FIELDS = ("seq", "prev_hash", "event_hash")
+
+
+def _canonical_event_json(core: dict) -> bytes:
+    def fallback(value):
+        if isinstance(value, (bytes, bytearray)):
+            return {"__bytes__": bytes(value).hex()}
+        raise TypeError("event field is not JSON-canonical: "
+                        "%r" % type(value).__name__)
+    return json.dumps(core, sort_keys=True,
+                      separators=(",", ":"),
+                      default=fallback).encode("utf-8")
+
+
+def _event_core(event: dict) -> dict:
+    return {k: v for k, v in event.items()
+            if k not in _EVENT_CHAIN_FIELDS}
+
+
+def _compute_event_hash(seq: int, prev_hash: str,
+                        core: dict) -> str:
+    h = hashlib.sha256()
+    h.update(_EVENT_DOMAIN)
+    h.update(seq.to_bytes(8, "big"))
+    h.update(bytes.fromhex(prev_hash))
+    h.update(_canonical_event_json(core))
+    return h.hexdigest()
+
+
+def _verify_event_chain(events, expected_count=None,
+                        expected_head=None) -> str:
+    """Verify an exported event log's hash chain end to
+    end and return its head hash. Raises ValueError on any
+    break: a missing or wrong sequence number, a prev_hash
+    that does not link to the previous event, a content hash
+    that does not recompute (an edited event), or a final
+    head/count that does not match the export's recorded
+    values (a truncated or extended history). An event with
+    no chain fields at all is rejected, not grandfathered:
+    an unauthenticated history is not a history rebuild
+    will replay."""
+    if expected_count is not None \
+            and len(events) != expected_count:
+        raise ValueError(
+            "event log has %d events but the export records "
+            "%d: the history was truncated or extended"
+            % (len(events), expected_count))
+    prev = _EVENT_GENESIS
+    for seq, event in enumerate(events):
+        if not isinstance(event, dict):
+            raise ValueError("event %d is not an object" % seq)
+        if event.get("seq") != seq:
+            raise ValueError(
+                "event at position %d carries sequence %r: "
+                "the history was reordered or edited"
+                % (seq, event.get("seq")))
+        if event.get("prev_hash") != prev:
+            raise ValueError(
+                "event %d does not link to its predecessor: "
+                "the history was reordered or edited" % seq)
+        recorded = event.get("event_hash")
+        if not isinstance(recorded, str):
+            raise ValueError(
+                "event %d carries no chain hash: the history "
+                "is unauthenticated" % seq)
+        expect = _compute_event_hash(seq, prev,
+                                     _event_core(event))
+        if recorded != expect:
+            raise ValueError(
+                "event %d fails its chain hash: its content "
+                "was altered after recording" % seq)
+        prev = recorded
+    if expected_head is not None and prev != expected_head:
+        raise ValueError(
+            "event log head does not match the export's "
+            "recorded head: the history was truncated or "
+            "extended")
+    return prev
 
 
 class ClaimsRegistry:
@@ -159,7 +268,8 @@ class ClaimsRegistry:
         self._events = []            # ordered register/update
                                      # log: the deterministic
                                      # input history rebuild
-                                     # replays
+                                     # replays, hash-chained
+        self._event_head = _EVENT_GENESIS
 
     # -- helpers --
     def _depth(self, claim, current_height):
@@ -282,6 +392,12 @@ class ClaimsRegistry:
 
     def _record_event(self, event: dict) -> None:
         event["observer"] = self._observer_snapshot()
+        seq = len(self._events)
+        event["seq"] = seq
+        event["prev_hash"] = self._event_head
+        event["event_hash"] = _compute_event_hash(
+            seq, self._event_head, _event_core(event))
+        self._event_head = event["event_hash"]
         self._events.append(event)
 
     # -- registration --
@@ -461,12 +577,14 @@ class ClaimsRegistry:
         """Export everything needed to rebuild this registry
         deterministically: its configuration, the
         authenticated claim bundles in registration order
-        (with the anchor facts registration used), and the
+        (with the anchor facts registration used), the
         chain observations an observer-backed registry was
-        judged against. The export contains only data the
-        registry itself verified - bundles were
-        cryptographically validated at registration, and
-        rebuild re-validates them."""
+        judged against, and the hash-chained event log with
+        its head hash and event count, so rebuild can
+        authenticate the history before replaying it. The
+        export contains only data the registry itself
+        verified - bundles were cryptographically validated
+        at registration, and rebuild re-validates them."""
         entries = []
         for c in self._claims:
             if c["status"] == CONTESTED:
@@ -510,6 +628,8 @@ class ClaimsRegistry:
             "claims": entries,
             "observations": observations,
             "events": self._events,
+            "event_count": len(self._events),
+            "event_head": self._event_head,
         }
 
     @classmethod
@@ -524,9 +644,19 @@ class ClaimsRegistry:
         that history - including history-dependent outcomes
         like a promotion at one height followed by a reorg
         suspension at a lower one - so the rebuilt
-        registry's ``state_digest`` equals the original's."""
+        registry's ``state_digest`` equals the original's.
+
+        The history is authenticated before it is replayed:
+        the event log's hash chain (sequence numbers,
+        prev-hash links, per-event content hashes, and the
+        export's recorded head hash and event count) is
+        verified end to end first, and a tampered,
+        reordered, truncated or extended history raises
+        ValueError without replaying a single event."""
         from . import chain as _chain
         events = exported.get("events") or []
+        _verify_event_chain(events, exported.get("event_count"),
+                            exported.get("event_head"))
         if observer is None and any(
                 e.get("observer") for e in events):
             observer = _chain.StaticChainObserver(

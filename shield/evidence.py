@@ -51,7 +51,8 @@ Evidence types and their issuers:
 * ``VerifiedSuccessionProof`` -
   ``issue_verified_succession_proof``, after a succession
   chain's hash links, rotation signatures, genesis binding
-  and per-link chain anchors all verify.
+  and per-link chain anchors all verify, each anchor at or
+  beyond a positive confirmation-depth floor.
 * ``ConsensusCapabilityProof`` -
   ``issue_consensus_capability_proof``, issued only when
   the network's activation table records the named PQ
@@ -97,6 +98,9 @@ def _field_bytes(value) -> bytes:
         return b"s:" + value.encode("utf-8")
     if isinstance(value, (bytes, bytearray)):
         return b"y:" + bytes(value)
+    if isinstance(value, (tuple, list)):
+        return b"l:[" + b"\x1f".join(
+            _field_bytes(item) for item in value) + b"]"
     raise TypeError("unhashable evidence field type %r"
                     % type(value).__name__)
 
@@ -208,16 +212,25 @@ class VerifiedSuccessionProof(_Evidence):
     """A succession link chain verified end to end: hash
     links, every rotation's PQ signature, the genesis link's
     binding to the original attestation, and every link's
-    on-chain anchor. Carries the full claim identity - the
-    network genesis hash, the claim reference, the original
-    attestation's anchor, the head link's hash, the current
-    and pre-committed next PQ key hashes, and the claim's
-    address and script - so a consumer can compare the whole
-    identity, not one field of it."""
+    on-chain anchor - each anchor confirmed at or beyond a
+    positive depth floor when the proof was issued. Carries
+    the full claim identity - the network genesis hash, the
+    claim reference, the original attestation's anchor, the
+    head link's hash, the current and pre-committed next PQ
+    key hashes, and the claim's address and script - so a
+    consumer can compare the whole identity, not one field
+    of it. It also carries, per link, the anchor transaction
+    id, the anchor hash it carried, and the depth observed
+    at issuance, plus the depth floor that was applied - so
+    a consumer can re-observe every anchor at decision time
+    and require the floor to still hold, instead of trusting
+    that the anchors were confirmed once, at issuance."""
     __slots__ = ("network_genesis_hash", "claim_reference",
                  "original_attestation_anchor", "head_link_hash",
                  "current_pq_key_hash", "next_pq_hash",
-                 "address", "script_pubkey")
+                 "address", "script_pubkey", "anchor_txids",
+                 "link_anchor_hashes", "link_depths",
+                 "required_depth")
     _fields = __slots__
 
 
@@ -304,7 +317,8 @@ def issue_confirmed_registry_claim(registry, reference):
 
 def issue_verified_succession_proof(payloads, rotations,
                                     attestation_bundle, observer,
-                                    anchor_txids, network=None):
+                                    anchor_txids, network=None,
+                                    min_confirmations=1):
     """Verify a succession chain end to end and issue a
     VerifiedSuccessionProof, else None. Every step is
     checked against primary artefacts:
@@ -323,8 +337,28 @@ def issue_verified_succession_proof(payloads, rotations,
       reference;
     * every link is anchored: the chain observer reports
       its anchor transaction in a block, carrying exactly
-      that link's hash, on the expected network.
+      that link's hash, on the expected network, at a depth
+      at or beyond the confirmation floor.
+
+    The depth floor is verifier policy, never claimant
+    input: it is the max of this function's own
+    ``min_confirmations`` (a positive integer; zero or
+    negative is a configuration error and raises) and the
+    attestation record's requested depth - the claim's own
+    policy. Presence in a block alone is not enough: an
+    anchor at depth 1 can be reorged away as easily as it
+    arrived, and a proof issued against it would outlive
+    the fact it rests on. The proof records the floor and
+    each link's observed depth so consumers can re-check
+    both at decision time.
     """
+    if not isinstance(min_confirmations, int) \
+            or isinstance(min_confirmations, bool) \
+            or min_confirmations < 1:
+        raise ValueError(
+            "verifier min_confirmations must be a positive "
+            "integer - succession anchor depth is verifier "
+            "policy, never zero")
     from . import attestation as att
     from . import chain
     from . import succession as sx
@@ -361,6 +395,15 @@ def issue_verified_succession_proof(payloads, rotations,
     if observer_network is not None \
             and observer_network != effective_network:
         return None
+    try:
+        record_floor = int(record.get("min_confirmations") or 0)
+    except (TypeError, ValueError):
+        return None
+    required_depth = max(min_confirmations, record_floor)
+    if required_depth < 1:
+        return None
+    tip = observer.current_height()
+    link_depths = []
     for payload, rotation, txid in zip(payloads, rotations,
                                        anchor_txids):
         if not isinstance(rotation, dict):
@@ -378,6 +421,10 @@ def issue_verified_succession_proof(payloads, rotations,
             return None
         if obs.anchor != sx.link_hash(payload):
             return None
+        depth = tip - obs.block_height + 1
+        if depth < required_depth:
+            return None
+        link_depths.append(depth)
     head = links[-1]
     script = bytes.fromhex(record["script_pubkey"])
     return _issue(
@@ -391,7 +438,12 @@ def issue_verified_succession_proof(payloads, rotations,
         current_pq_key_hash=head["current_pq_hash"].hex(),
         next_pq_hash=head["next_pq_hash"].hex(),
         address=head["address"],
-        script_pubkey=record["script_pubkey"])
+        script_pubkey=record["script_pubkey"],
+        anchor_txids=tuple(anchor_txids),
+        link_anchor_hashes=tuple(
+            sx.link_hash(p).hex() for p in payloads),
+        link_depths=tuple(link_depths),
+        required_depth=required_depth)
 
 
 def issue_consensus_capability_proof(network, output_type,

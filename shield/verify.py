@@ -299,7 +299,13 @@ def verify_utxo_claim(bundle: dict, observer=None,
       it as more.
     * ``UTXO_EXISTENCE_CONFIRMED`` - additionally, a chain
       observer reports the outpoint's creating transaction
-      in a block: the outpoint exists (or existed).
+      in a block AND the output actually observed there
+      carries exactly the scriptPubKey the claim attests.
+      Existence of an outpoint is not existence of THIS
+      claim's output: a signed claim naming a real outpoint
+      but a different script binds nothing on-chain, so a
+      script mismatch (or an observation that does not
+      report the script at all) stops at UTXO_CLAIM_SIGNED.
     * ``UTXO_UNSPENT_CONFIRMED`` - additionally, the
       observer reports the outpoint currently unspent.
 
@@ -331,11 +337,30 @@ def verify_utxo_claim(bundle: dict, observer=None,
         obs = observer.outpoint_observation(
             record["outpoint"]["txid"],
             int(record["outpoint"]["vout"]))
-        if obs is not None and obs.get("exists"):
+        if obs is not None and obs.get("exists") \
+                and obs.get("script_pubkey") is None:
+            notes.append(
+                "the observer reports the outpoint but not "
+                "its scriptPubKey: the claim's script binding "
+                "cannot be confirmed, so existence is NOT "
+                "confirmed")
+        elif obs is not None and obs.get("exists") \
+                and obs.get("script_pubkey") \
+                != record["script_pubkey"]:
+            notes.append(
+                "the observer reports scriptPubKey %s for "
+                "the outpoint, but the claim attests %s: the "
+                "claim does not bind the observed output, so "
+                "existence is NOT confirmed"
+                % (obs.get("script_pubkey"),
+                   record["script_pubkey"]))
+        elif obs is not None and obs.get("exists"):
             established = UTXO_EXISTENCE_CONFIRMED
             notes.append(
                 "the outpoint's creating transaction is "
-                "observed in block %s: the outpoint exists"
+                "observed in block %s and the observed "
+                "output carries exactly the attested "
+                "scriptPubKey: the outpoint exists as claimed"
                 % obs.get("block_hash"))
             if not obs.get("spent", True):
                 established = UTXO_UNSPENT_CONFIRMED

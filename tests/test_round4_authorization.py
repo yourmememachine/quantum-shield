@@ -541,9 +541,11 @@ class TestUTXOLevels(unittest.TestCase):
         obs = chain.StaticChainObserver(height=110,
                                         network="mainnet")
         if spent is not None:
-            obs.add_outpoint(self.outpoint["txid"].hex(), 3,
-                             spent=spent, height=100,
-                             block_hash=BLOCK)
+            obs.add_outpoint(
+                self.outpoint["txid"].hex(), 3,
+                spent=spent, height=100, block_hash=BLOCK,
+                script_pubkey=self.bundle["record"]
+                ["script_pubkey"])
         return obs
 
     def test_signed_claim_alone_is_not_existence(self):

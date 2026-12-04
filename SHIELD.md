@@ -269,7 +269,7 @@ a few thousand SHA-256 compressions per operation.
 
 ## Limits - stated plainly
 
-* **Status: research implementation (v0.4 prototype).** The
+* **Status: research implementation (v0.5 prototype).** The
   pure-Python cryptography is not constant-time; the package
   has been through several design revisions - not an audit -
   and it must not protect real funds. The current record
@@ -285,7 +285,22 @@ a few thousand SHA-256 compressions per operation.
   full claim identity is compared; and an XMSS signer's
   state checkpoint is verified as a unit (journal prefix,
   public root, leaf index) before an anchored signer is
-  reopened.
+  reopened. The v0.5 revision closes the freshness and
+  binding gaps that remained: evidence is no longer trusted
+  as a permanent snapshot - a migration tracker configured
+  with the registry and a chain observer re-validates at
+  decision time that the claim still stands ACTIVE at its
+  required depth and that the attestation and succession
+  anchors are still in the active chain at theirs, so a
+  reorg between issuance and decision blocks the
+  transition; UTXO existence/unspent levels now require
+  the observed output's actual scriptPubKey to match the
+  attested script byte-for-byte; succession anchors must
+  sit at or beyond a positive depth floor (the max of the
+  verifier's own minimum and the claim record's request),
+  recorded in the proof and re-checked at consumption; and
+  the registry's event log is hash-chained, with rebuild
+  verifying the chain before replaying any of it.
 * This layer cannot change Bitcoin's consensus rules. Nothing
   here makes an on-chain spend quantum-resistant; spends are
   still ECDSA/Schnorr until Bitcoin adopts post-quantum outputs.

@@ -177,9 +177,32 @@ class MigrationTracker:
     different claim does not move this tracker. Passing True,
     a dict, or a forged/wrong-type object raises
     TransitionError.
+
+    Evidence is a snapshot: it was true when it was issued.
+    A transition that consumes registry or succession
+    evidence therefore re-validates the underlying facts at
+    decision time whenever the tracker is configured with
+    the primary sources - a ``registry`` and/or a chain
+    ``observer``, constructor-injected the way the registry
+    itself takes its observer. With a registry, pq_ready
+    re-reads the registry's live standing claim (refreshing
+    its depths from its observer first, when it has one):
+    the claim must still stand ACTIVE, unreplaced, at its
+    required depth. With an observer, pq_ready re-observes
+    the attestation anchor and every succession link anchor:
+    each must still be present in the active chain, still
+    carrying the attested bytes, at or beyond its required
+    depth. A reorg between issuance and decision therefore
+    blocks the transition and leaves the state unchanged -
+    stale evidence moves nothing. A tracker configured with
+    neither source runs in the trusted-local mode the
+    registry also supports: it checks the evidence objects
+    themselves (type, content hash, identity binding) and
+    cannot re-observe the chain.
     """
 
-    def __init__(self, reference: str, network: str = "mainnet"):
+    def __init__(self, reference: str, network: str = "mainnet",
+                 registry=None, observer=None):
         self.reference = reference
         self.network = network
         self.state = UNASSESSED
@@ -188,6 +211,8 @@ class MigrationTracker:
         self._attest_evidence = None
         self._required_depth = None
         self._expected_migration = None
+        self._registry = registry
+        self._observer = observer
 
     def _go(self, new_state, note):
         self.history.append(
@@ -302,10 +327,116 @@ class MigrationTracker:
                 raise TransitionError(
                     "succession proof's %s does not match the "
                     "attested claim's identity" % name)
+        self._verify_fresh(claim_evidence, succession_evidence)
         self._required_depth = claim_evidence.required_depth
         self._go(PQREADY, "claim active at depth %d, "
                           "succession committed"
                  % claim_evidence.depth)
+
+    def _verify_fresh(self, claim_evidence, succession_evidence):
+        """Decision-time re-validation of the facts the
+        evidence was issued against, run by pq_ready before
+        it moves. The evidence objects are snapshots; the
+        registry and the chain observer are the live primary
+        sources. Any fact that no longer holds - the claim
+        superseded, suspended, or below depth; an anchor
+        reorged out of the active chain or shallower than
+        its floor - raises TransitionError and the tracker
+        does not move. Sources the tracker was not
+        configured with are not consulted (see the class
+        docstring on trusted-local mode)."""
+        registry = self._registry
+        if registry is not None:
+            # Refresh the registry's depths from its own
+            # observer first, when it has one, so the
+            # standing claim is judged on current chain
+            # facts, not on the depths stored at issuance.
+            if getattr(registry, "_observer", None) is not None:
+                registry.update_depth()
+            fresh = registry.evidence_for(self.reference)
+            if fresh is None:
+                raise TransitionError(
+                    "the registry no longer reports this "
+                    "claim ACTIVE at its required depth: the "
+                    "registry evidence is stale (the claim "
+                    "was superseded, suspended, or lost "
+                    "depth) and PQREADY is refused")
+            if fresh.anchor != claim_evidence.anchor \
+                    or fresh.anchor \
+                    != self._attest_evidence.anchor:
+                raise TransitionError(
+                    "the registry's standing claim has a "
+                    "different anchor than the evidence "
+                    "presented: the evidence is stale (a "
+                    "successor now stands) and PQREADY is "
+                    "refused")
+            if fresh.anchor_txid != claim_evidence.anchor_txid:
+                raise TransitionError(
+                    "the registry's standing claim is "
+                    "anchored by a different transaction than "
+                    "the evidence presented: the evidence is "
+                    "stale and PQREADY is refused")
+        observer = self._observer
+        if observer is None:
+            return
+        observer_network = getattr(observer, "network", None)
+        if observer_network is not None \
+                and observer_network != self.network:
+            raise TransitionError(
+                "the configured chain observer reports "
+                "network %r, this tracker is %r"
+                % (observer_network, self.network))
+        tip = observer.current_height()
+        anchor_txid = claim_evidence.anchor_txid
+        if anchor_txid is None:
+            raise TransitionError(
+                "the registry evidence names no anchor "
+                "transaction, so the attestation anchor "
+                "cannot be re-observed at decision time: "
+                "PQREADY is refused")
+        obs = observer.anchor_observation(anchor_txid)
+        if obs is None:
+            raise TransitionError(
+                "the attestation anchor transaction is no "
+                "longer observed in the active chain (a "
+                "reorg removed it): the evidence is stale "
+                "and PQREADY is refused")
+        if obs.anchor.hex() != self._attest_evidence.anchor:
+            raise TransitionError(
+                "the attestation anchor transaction no "
+                "longer carries the attested anchor: the "
+                "evidence is stale and PQREADY is refused")
+        depth = tip - obs.block_height + 1
+        if depth < claim_evidence.required_depth:
+            raise TransitionError(
+                "the attestation anchor's depth is now %d, "
+                "below the required %d: the evidence is "
+                "stale and PQREADY is refused"
+                % (depth, claim_evidence.required_depth))
+        required = succession_evidence.required_depth
+        links = zip(succession_evidence.anchor_txids,
+                    succession_evidence.link_anchor_hashes)
+        for txid, anchor_hex in links:
+            link_obs = observer.anchor_observation(txid)
+            if link_obs is None:
+                raise TransitionError(
+                    "succession anchor transaction %s is no "
+                    "longer observed in the active chain (a "
+                    "reorg removed it): the succession proof "
+                    "is stale and PQREADY is refused" % txid)
+            if link_obs.anchor.hex() != anchor_hex:
+                raise TransitionError(
+                    "succession anchor transaction %s no "
+                    "longer carries its link hash: the "
+                    "succession proof is stale and PQREADY "
+                    "is refused" % txid)
+            link_depth = tip - link_obs.block_height + 1
+            if link_depth < required:
+                raise TransitionError(
+                    "succession anchor %s is now at depth "
+                    "%d, below the required %d: the "
+                    "succession proof is stale and PQREADY "
+                    "is refused" % (txid, link_depth, required))
 
     def begin_migration(self, capability_proof,
                         expected_source_outpoint=None,

@@ -8,15 +8,20 @@ a claims registry, and a vault policy / migration engine.
 Pure Python 3.12 standard library. No dependencies, no network
 access, no real keys, nothing is ever broadcast.
 
-> **Status: research implementation - v0.3 prototype.**
+> **Status: research implementation - v0.4 prototype.**
 > This is not a production release. Earlier revisions had
 > real defects - an attestation that proved nothing about
 > control, a registry that could destroy its own standing
 > claim on a reorg, claimant-chosen confirmation depth,
 > migration transitions gated on caller-asserted booleans,
-> and an incompletely bound signer-state checkpoint. The
-> current design closes those defects; the design history
-> is written into the module docstrings and [SHIELD.md](SHIELD.md).
+> an incompletely bound signer-state checkpoint, evidence
+> objects any caller could construct, succession proofs
+> that checked hash links but never the rotation
+> signatures behind them, and a signer checkpoint whose
+> XMSS identity fields were never compared to the signer
+> on reopen. The current design closes those defects; the
+> design history is written into the module docstrings and
+> [SHIELD.md](SHIELD.md).
 > The pure-Python crypto is not constant-time and has not
 > been audited. Do not protect real funds with it.
 
@@ -61,12 +66,12 @@ The full threat model is in [SHIELD.md](SHIELD.md).
 | `shield/scanner.py` | Local quantum-exposure classification of addresses / scripts / descriptors |
 | `shield/commitment.py` | v1 OP_RETURN commitment payloads and unsigned tx templates (superseded by Attestation v2 for new claims) |
 | `shield/attestation.py` | Attestation v2: salted, domain-separated records authorised by BOTH the Bitcoin key (ECDSA) and the PQ key; complete signer-state checkpoint; ADDRESS_LEVEL and UTXO_LEVEL claim types; strict format validation |
-| `shield/registry.py` | Claims registry: deterministic conflict resolution, staged succession, policy-owned confirmation depth read from a chain observer, network + suite pinning |
-| `shield/succession.py` | Pre-committed key succession: each commitment commits to the next PQ key's hash, so a burned/lost key rotates without reuse |
-| `shield/policy.py` | Protection plans, the migration state machine (transitions take typed evidence, not booleans), and the PQ-COMMITTED / PQ-SPENDABLE capability boundary |
-| `shield/verify.py` | Standalone attestation verifier with named levels (CRYPTOGRAPHIC / ANCHORED / CONFIRMED) - no signer state |
-| `shield/chain.py` | Network identity: genesis-scoped claim references, and the chain-observer adapter confirmation depth is read from |
-| `shield/evidence.py` | Typed evidence objects - the only inputs the policy engine's security transitions accept |
+| `shield/registry.py` | Claims registry: deterministic conflict resolution, staged succession, policy-owned confirmation depth read from a chain observer, network + suite pinning; exportable and rebuildable from its recorded input history with an identical state digest |
+| `shield/succession.py` | Pre-committed key succession: each commitment commits to the next PQ key's hash, so a burned/lost key rotates without reuse; a succession proof verifies every rotation's PQ signature, the genesis link's binding to the original attestation, and every link's on-chain anchor |
+| `shield/policy.py` | Protection plans, the migration state machine (transitions take typed evidence, not booleans, and re-validate it against primary sources at decision time), and the PQ-COMMITTED / PQ-SPENDABLE capability boundary |
+| `shield/verify.py` | Standalone attestation verifier with named levels (CRYPTOGRAPHIC / ANCHORED / CONFIRMED) plus levelled UTXO-claim verification (UTXO_CLAIM_SIGNED / UTXO_EXISTENCE_CONFIRMED / UTXO_UNSPENT_CONFIRMED) - no signer state |
+| `shield/chain.py` | Network identity: genesis-scoped claim references, and the chain-observer adapters confirmation depth is read from - a static facts adapter and a Bitcoin Core-backed observer over a caller-supplied transport |
+| `shield/evidence.py` | Typed evidence objects - the only inputs the policy engine's security transitions accept; issued only by this module's issuer functions after re-verification, and content-hashed |
 
 See also: [SHIELD.md](SHIELD.md) (threat model and limits),
 [BTC_INTEGRATION.md](BTC_INTEGRATION.md) (how the classes and the
@@ -182,7 +187,7 @@ emergency migration plan structure.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests    # 195 tests
+python3 -m unittest discover -s tests    # 227 tests
 python3 benchmark.py                     # WOTS+ timing
 ```
 

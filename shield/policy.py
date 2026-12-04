@@ -57,33 +57,59 @@ _ACTIVATED_PQ_OUTPUTS = {
 
 def consensus_capability_proof(network: str, output_type: str,
                                activation_height: int):
-    """Mint a ConsensusCapabilityProof - IF the named output
+    """Issue a ConsensusCapabilityProof - IF the named output
     type has actually activated on the named network per the
     activation table. Raises TransitionError otherwise. For
     mainnet today this ALWAYS raises: there is no path from
     this function to a proof, and therefore no path to
-    PQ-SPENDABLE, until a real activation is recorded here."""
-    key = (network, output_type)
-    if key not in _ACTIVATED_PQ_OUTPUTS:
-        raise TransitionError(
-            "no post-quantum output type %r has activated on "
-            "%s; PQ-SPENDABLE cannot be established"
-            % (output_type, network))
-    if int(activation_height) != _ACTIVATED_PQ_OUTPUTS[key]:
+    PQ-SPENDABLE, until a real activation is recorded here.
+    Issuance goes through
+    shield.evidence.issue_consensus_capability_proof with
+    this module's table as the authority."""
+    proof = ev.issue_consensus_capability_proof(
+        network, output_type, activation_height,
+        _ACTIVATED_PQ_OUTPUTS)
+    if proof is None:
+        key = (network, output_type)
+        if key not in _ACTIVATED_PQ_OUTPUTS:
+            raise TransitionError(
+                "no post-quantum output type %r has activated "
+                "on %s; PQ-SPENDABLE cannot be established"
+                % (output_type, network))
         raise TransitionError(
             "activation height mismatch for %r on %s"
             % (output_type, network))
-    return ev.ConsensusCapabilityProof._mint(
-        network=network, output_type=output_type,
-        activation_height=int(activation_height))
+    return proof
+
+
+def _capability_proof_authoritative(proof) -> bool:
+    """Re-validate a capability proof at decision time
+    against the primary source: the activation table. The
+    object is a carrier; the TABLE is the authority. A proof
+    whose content hash fails, or whose (network, output
+    type, height) the table does not record, establishes
+    nothing - in particular, a proof-shaped object naming
+    mainnet establishes nothing, because the table has no
+    mainnet entry."""
+    if not isinstance(proof, ev.ConsensusCapabilityProof):
+        return False
+    if not ev.content_hash_valid(proof):
+        return False
+    key = (proof.network, proof.output_type)
+    return key in _ACTIVATED_PQ_OUTPUTS \
+        and int(proof.activation_height) \
+        == int(_ACTIVATED_PQ_OUTPUTS[key])
 
 
 def capability_status(capability_proof=None) -> dict:
     """The capability boundary for a plan or report. Without
-    a ConsensusCapabilityProof the answer is PQ-COMMITTED /
-    pq_spendable False - always. A non-proof argument is a
-    programming error and raises: silently treating True as
-    spendable was the earlier defect."""
+    an authoritative ConsensusCapabilityProof the answer is
+    PQ-COMMITTED / pq_spendable False - always. The proof is
+    re-validated against the activation table here, at
+    decision time: an object the table does not back yields
+    NOT-ACTIVE, however it was constructed. A non-proof
+    argument is a programming error and raises: silently
+    treating True as spendable was the earlier defect."""
     if capability_proof is not None and not isinstance(
             capability_proof, ev.ConsensusCapabilityProof):
         raise TypeError(
@@ -92,7 +118,7 @@ def capability_status(capability_proof=None) -> dict:
             "%r - PQ-SPENDABLE is established by evidence, "
             "never asserted by a caller"
             % type(capability_proof).__name__)
-    spendable = capability_proof is not None
+    spendable = _capability_proof_authoritative(capability_proof)
     return {
         "capability": "PQ-SPENDABLE" if spendable
                       else "PQ-COMMITTED",
@@ -161,6 +187,7 @@ class MigrationTracker:
         self._capability_proof = None
         self._attest_evidence = None
         self._required_depth = None
+        self._expected_migration = None
 
     def _go(self, new_state, note):
         self.history.append(
@@ -193,6 +220,11 @@ class MigrationTracker:
                 "attest requires a VerifiedAttestation issued "
                 "by shield.attestation's verifier - not a "
                 "boolean, not a caller's assertion")
+        if not ev.content_hash_valid(attestation_evidence):
+            raise TransitionError(
+                "attestation evidence fails its content-hash "
+                "check: it was not issued in this form by the "
+                "verifier")
         if attestation_evidence.claim_reference != self.reference:
             raise TransitionError(
                 "attestation evidence is for a different claim "
@@ -215,6 +247,11 @@ class MigrationTracker:
                 "PQREADY requires a ConfirmedRegistryClaim "
                 "issued by the claims registry for an ACTIVE "
                 "claim - not a boolean")
+        if not ev.content_hash_valid(claim_evidence):
+            raise TransitionError(
+                "registry evidence fails its content-hash "
+                "check: it was not issued in this form by the "
+                "registry")
         if claim_evidence.claim_reference != self.reference:
             raise TransitionError(
                 "registry evidence is for a different claim "
@@ -229,32 +266,78 @@ class MigrationTracker:
                 "PQREADY requires a VerifiedSuccessionProof "
                 "issued by shield.succession's chain verifier "
                 "- not a boolean")
-        if succession_evidence.next_pq_hash \
-                != self._attest_evidence.succession_ref:
+        if not ev.content_hash_valid(succession_evidence):
             raise TransitionError(
-                "succession proof's pre-committed next key "
-                "does not match the attested record's "
-                "succession reference")
+                "succession proof fails its content-hash "
+                "check: it was not issued in this form by the "
+                "succession verifier")
+        # The FULL claim identity must match the attested
+        # record - reference, network, original anchor,
+        # current key, pre-committed next key, address and
+        # script. Comparing only the next-key hash (the
+        # earlier behaviour) let a proof about a different
+        # claim with a colliding next-key hash speak for
+        # this tracker.
+        from . import chain as _chain
+        att_ev = self._attest_evidence
+        identity_checks = (
+            ("claim reference", succession_evidence
+             .claim_reference, self.reference),
+            ("network genesis hash", succession_evidence
+             .network_genesis_hash,
+             _chain.genesis_hash(self.network).hex()),
+            ("original attestation anchor", succession_evidence
+             .original_attestation_anchor, att_ev.anchor),
+            ("current PQ key hash", succession_evidence
+             .current_pq_key_hash, att_ev.pq_key_hash),
+            ("pre-committed next key hash", succession_evidence
+             .next_pq_hash, att_ev.succession_ref),
+            ("address", succession_evidence.address,
+             att_ev.address),
+            ("script", succession_evidence.script_pubkey,
+             att_ev.script_pubkey),
+        )
+        for name, got, want in identity_checks:
+            if got != want:
+                raise TransitionError(
+                    "succession proof's %s does not match the "
+                    "attested claim's identity" % name)
         self._required_depth = claim_evidence.required_depth
         self._go(PQREADY, "claim active at depth %d, "
                           "succession committed"
                  % claim_evidence.depth)
 
-    def begin_migration(self, capability_proof):
+    def begin_migration(self, capability_proof,
+                        expected_source_outpoint=None,
+                        expected_destination_script_pubkey=None,
+                        expected_destination_output_index=None):
         self._require(PQREADY)
         if not isinstance(capability_proof,
                           ev.ConsensusCapabilityProof):
             raise TransitionError(
                 "MIGRATING requires a ConsensusCapabilityProof "
                 "(PQ-SPENDABLE established by a consensus "
-                "activation). None can be minted for any "
+                "activation). None can be issued for any "
                 "network today; the output stays PQ-COMMITTED.")
+        if not _capability_proof_authoritative(capability_proof):
+            raise TransitionError(
+                "capability proof is not backed by the "
+                "activation table: the table, not the object, "
+                "is the authority on PQ-SPENDABLE, and it "
+                "records no such activation")
         if capability_proof.network != self.network:
             raise TransitionError(
                 "capability proof is for network %r, this "
                 "tracker is %r"
                 % (capability_proof.network, self.network))
         self._capability_proof = capability_proof
+        self._expected_migration = {
+            "source_outpoint": expected_source_outpoint,
+            "destination_script_pubkey":
+                expected_destination_script_pubkey,
+            "destination_output_index":
+                expected_destination_output_index,
+        }
         self._go(MIGRATING,
                  "consensus PQ output %r available on %s; "
                  "migration begun"
@@ -269,10 +352,41 @@ class MigrationTracker:
                 "complete requires a "
                 "ConfirmedMigrationTransaction issued by a "
                 "chain observer - not caller-supplied depths")
+        if not ev.content_hash_valid(tx_evidence):
+            raise TransitionError(
+                "migration transaction evidence fails its "
+                "content-hash check: it was not issued in "
+                "this form by a chain observer")
+        from . import chain as _chain
+        if tx_evidence.network_genesis_hash is not None \
+                and tx_evidence.network_genesis_hash \
+                != _chain.genesis_hash(self.network).hex():
+            raise TransitionError(
+                "migration transaction was observed on a "
+                "different network than this tracker")
         if tx_evidence.depth < self._required_depth:
             raise TransitionError(
                 "migration transaction depth %d below required "
                 "%d" % (tx_evidence.depth, self._required_depth))
+        if self._expected_migration:
+            binding = (
+                ("source outpoint", tx_evidence.source_outpoint,
+                 self._expected_migration["source_outpoint"]),
+                ("destination script",
+                 tx_evidence.destination_script_pubkey,
+                 self._expected_migration[
+                     "destination_script_pubkey"]),
+                ("destination output index",
+                 tx_evidence.destination_output_index,
+                 self._expected_migration[
+                     "destination_output_index"]),
+            )
+            for name, got, want in binding:
+                if want is not None and got != want:
+                    raise TransitionError(
+                        "confirmed migration transaction's %s "
+                        "does not match the migration begun "
+                        "for this tracker" % name)
         self._go(MIGRATED, "migration confirmed at depth %d "
                            "(block %s)"
                  % (tx_evidence.depth,

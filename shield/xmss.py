@@ -74,11 +74,14 @@ stated precisely:
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 from dataclasses import dataclass
 from typing import List, Optional
 
 from . import wots
-from .stateful import ReservationJournal, _FileLock
+from .stateful import (ReservationJournal, StateIntegrityError,
+                       _FileLock, _fsync_dir)
 from .wots_adapter import WotsAdapter
 
 HEIGHT = 10
@@ -96,7 +99,7 @@ __all__ = [
     "HEIGHT", "LEAVES", "SIG_SIZE", "SIG_BODY_SIZE",
     "PARAMETER_SET_ID", "Address", "XMSSKeyPair",
     "XMSSSigner", "JournalIndexStore", "keygen", "sign",
-    "verify", "signature_leaf_index",
+    "verify", "signature_leaf_index", "verify_signer_checkpoint",
 ]
 
 
@@ -370,20 +373,157 @@ class JournalIndexStore:
         return nxt
 
 
+def verify_signer_checkpoint(checkpoint: dict, signer) -> None:
+    """Verify a complete signer-state checkpoint AS A UNIT
+    against ``signer``. Raises StateIntegrityError (or its
+    RollbackDetectedError subclass) on any mismatch; returns
+    None only when every field checks out together:
+
+    * the journal's historical prefix at the checkpoint's
+      entry count - head hash and state-anchor digest
+      recomputed from that prefix must equal the recorded
+      values (the journal check, as before);
+    * the recorded XMSS public root equals THIS signer's
+      keypair root - a checkpoint minted under a different
+      XMSS identity is rejected, however consistent its
+      journal fields are;
+    * the recorded leaf index is consistent with the
+      journal's reservation history for this signer: it is
+      exactly the index reserved by the checkpoint's last
+      journal entry (-1 when the count is zero);
+    * the recorded entry count does not exceed the live
+      journal (a short journal is a rollback and the prefix
+      check fails closed on it).
+
+    Verifying the fields separately is not equivalent: a
+    checkpoint is a claim about one signer at one moment,
+    and it is verified as one."""
+    if not isinstance(checkpoint, dict):
+        raise StateIntegrityError(
+            "signer-state checkpoint is not an object")
+    required = ("journal_entry_count", "journal_head_hash",
+                "state_anchor_digest", "xmss_public_root",
+                "xmss_leaf_index")
+    for name in required:
+        if name not in checkpoint:
+            raise StateIntegrityError(
+                "signer-state checkpoint is missing %s" % name)
+    journal = signer._journal
+    journal.reload()
+    count = checkpoint["journal_entry_count"]
+    if not isinstance(count, int) or isinstance(count, bool) \
+            or count < 0:
+        raise StateIntegrityError(
+            "checkpoint journal_entry_count is not a "
+            "non-negative integer")
+    # Journal prefix + digest (fails closed on rollback and
+    # on any prefix rewrite).
+    journal.check_anchor({
+        "entries": count,
+        "head": checkpoint["journal_head_hash"],
+        "digest": checkpoint["state_anchor_digest"]})
+    # Identity binding: the root must be THIS signer's.
+    if checkpoint["xmss_public_root"] != signer.keypair.root.hex():
+        raise StateIntegrityError(
+            "checkpoint XMSS public root %s does not match "
+            "this signer's root %s: the checkpoint was minted "
+            "under a different XMSS identity"
+            % (checkpoint["xmss_public_root"],
+               signer.keypair.root.hex()))
+    # Leaf consistency with the reservation history.
+    leaf = checkpoint["xmss_leaf_index"]
+    if count == 0:
+        expected_leaf = -1
+    else:
+        expected_leaf = journal.reserved_index_at(count)
+    if leaf != expected_leaf:
+        raise StateIntegrityError(
+            "checkpoint leaf index %r is inconsistent with "
+            "the journal's reservation history at entry %d "
+            "(expected %d)" % (leaf, count, expected_leaf))
+
+
 class XMSSSigner:
     """Stateful XMSS signing with journaled leaf indices and
     the same external state anchor / rollback detection as
-    the one-time ring."""
+    the one-time ring.
+
+    Reopening discipline: once a signer's state checkpoint
+    has been anchored (``note_anchored_checkpoint`` - the
+    deployment step that binds the checkpoint into an
+    on-chain attestation), the signer is *anchored*, and
+    reopening it REQUIRES the anchored checkpoint to be
+    presented via ``checkpoint=`` and verified as a unit
+    (``verify_signer_checkpoint``). Reopening an anchored
+    signer without its checkpoint fails closed: without the
+    checkpoint there is no way to know the identity and
+    journal on disk are the ones that were anchored."""
 
     def __init__(self, state_path: str, master_seed: bytes,
-                 anchor: dict = None, keypair: XMSSKeyPair = None):
+                 anchor: dict = None, keypair: XMSSKeyPair = None,
+                 checkpoint: dict = None):
         self.keypair = keypair if keypair is not None \
             else XMSSKeyPair(master_seed)
         self._lock_path = state_path + ".lock"
         self._journal_path = state_path + ".journal"
+        self._anchored_path = state_path \
+            + ".anchored-checkpoint.json"
         self._journal = ReservationJournal(self._journal_path)
         self._journal.check_anchor(anchor)
         self._store = JournalIndexStore(self._journal)
+        stored = self._load_anchored_checkpoint()
+        if checkpoint is not None:
+            verify_signer_checkpoint(checkpoint, self)
+            if stored is not None and int(
+                    checkpoint["journal_entry_count"]) < int(
+                    stored["journal_entry_count"]):
+                raise StateIntegrityError(
+                    "presented checkpoint is older than the "
+                    "anchored checkpoint on record (%d < %d "
+                    "entries): refusing to reopen below the "
+                    "anchored state"
+                    % (checkpoint["journal_entry_count"],
+                       stored["journal_entry_count"]))
+        elif stored is not None:
+            raise StateIntegrityError(
+                "this signer has an anchored state checkpoint "
+                "on record, but none was presented on reopen: "
+                "refusing to open an anchored signer without "
+                "verifying its checkpoint as a unit")
+
+    # -- anchored checkpoint record --
+    def _load_anchored_checkpoint(self):
+        if not os.path.exists(self._anchored_path):
+            return None
+        with open(self._anchored_path, "r",
+                  encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def note_anchored_checkpoint(self, checkpoint: dict) -> None:
+        """Record ``checkpoint`` as this signer's anchored
+        state checkpoint (the one bound into an on-chain
+        attestation). The checkpoint is verified as a unit
+        first - an unverifiable checkpoint is never
+        recorded - then persisted durably. From this point
+        the signer is anchored: reopening requires the
+        checkpoint (see the class docstring)."""
+        verify_signer_checkpoint(checkpoint, self)
+        stored = self._load_anchored_checkpoint()
+        if stored is not None and int(
+                checkpoint["journal_entry_count"]) < int(
+                stored["journal_entry_count"]):
+            raise StateIntegrityError(
+                "cannot anchor a checkpoint older than the "
+                "one already on record")
+        directory = os.path.dirname(
+            os.path.abspath(self._anchored_path))
+        tmp = self._anchored_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(checkpoint, fh, indent=2, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self._anchored_path)
+        _fsync_dir(directory)
 
     def state_anchor(self) -> dict:
         return self._journal.anchor()

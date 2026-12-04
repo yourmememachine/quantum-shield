@@ -8,10 +8,12 @@ import tempfile
 import unittest
 
 from shield import attestation as att
+from shield import chain
 from shield import evidence as ev
 from shield import registry as reg
 from shield import succession as sx
 from shield import wots
+from shield import xmss
 from shield.policy import (
     MigrationTracker, TransitionError, capability_status,
     consensus_capability_proof, protection_plan,
@@ -66,26 +68,30 @@ class TestCapabilityBoundary(unittest.TestCase):
 
 
 class _EvidenceWorld:
-    """Real evidence, minted by the real components: a WOTS+
+    """Real evidence, issued by the real components: an XMSS
     attestation bundle, its VerifiedAttestation, a registry
-    ConfirmedRegistryClaim at depth, and a succession proof
-    whose next key matches the record's succession_ref."""
+    ConfirmedRegistryClaim at depth, and a succession proof -
+    genesis link signed by the attestation's XMSS credential
+    and anchored in a static observer - whose full claim
+    identity matches the record."""
 
     def __init__(self, tmp):
-        self.ring = OneTimeKeyRing(os.path.join(tmp, "ring.json"),
-                                   SEED)
+        self.signer = xmss.XMSSSigner(
+            os.path.join(tmp, "xmss.json"), b"\x07" * 32)
+        self.successor = xmss.XMSSKeyPair(b"\x09" * 32)
+        succession_ref = att.pq_key_hash(
+            att.ALG_XMSS, self.successor.public_key)
         self.record = att.create_record(
             network="mainnet", address=ADDR,
-            pq_algorithm=att.ALG_WOTS,
-            pq_public_key=self.ring.public_key(0),
-            succession_ref=wots.public_key_hash(
-                self.ring.public_key(1)),
-            signer_state_checkpoint=self.ring
-            .preview_state_checkpoint(0),
+            pq_algorithm=att.ALG_XMSS,
+            pq_public_key=self.signer.public_key,
+            succession_ref=succession_ref,
+            signer_state_checkpoint=self.signer
+            .preview_state_checkpoint(),
             min_confirmations=6, created_height=100,
             created_at=1700000000)
-        self.bundle = att.attest_with_ring(
-            self.record, LEGACY_PRIV, self.ring, 0)
+        self.bundle = att.attest_with_xmss(
+            self.record, LEGACY_PRIV, self.signer)
         self.reference = att.claim_reference(self.record).hex()
         self.attestation_evidence = \
             att.verify_attestation_evidence(self.bundle)
@@ -95,11 +101,22 @@ class _EvidenceWorld:
         self.claim_evidence = registry.evidence_for(
             self.reference)
         link = sx.build_link(
-            wots.public_key_hash(self.ring.public_key(0)),
-            wots.public_key_hash(self.ring.public_key(1)),
+            bytes.fromhex(self.record["pq_key_hash"]),
+            bytes.fromhex(self.record["succession_ref"]),
             ADDR, 1700000000, b"\x05" * 16)
+        rotation = {
+            "signature": self.signer.sign(sx.link_hash(link)),
+            "public_key": self.signer.public_key,
+            "pub_seed": self.signer.keypair.pub_seed,
+        }
+        observer = chain.StaticChainObserver(
+            height=110, network="mainnet",
+            anchors={"linktx": {
+                "anchor": sx.link_hash(link).hex(),
+                "height": 100, "block_hash": "ab" * 32}})
         self.succession_evidence = sx.verify_succession_proof(
-            [link])
+            [link], [rotation], self.bundle, observer,
+            ["linktx"])
 
 
 class TestMigrationStateMachine(unittest.TestCase):

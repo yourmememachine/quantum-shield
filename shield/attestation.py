@@ -654,19 +654,11 @@ def verify_attestation_evidence(bundle: dict,
                                 expected_network: str = None):
     """verify_attestation, returning typed evidence
     (shield.evidence.VerifiedAttestation) on success and None
-    on failure. This is the ONLY minting path for that
-    evidence type: the policy engine's ATTESTED transition
-    accepts nothing else."""
-    if not verify_attestation(
-            bundle,
-            expected_pq_algorithm=expected_pq_algorithm,
-            expected_network=expected_network):
-        return None
-    record = bundle["record"]
-    return evidence.VerifiedAttestation._mint(
-        claim_reference=claim_reference(record).hex(),
-        anchor=bundle["anchor"],
-        network=record["network"],
-        pq_algorithm=record["pq_algorithm"],
-        succession_ref=record["succession_ref"],
-        claim_type=record["claim_type"])
+    on failure. Issuance goes through
+    shield.evidence.issue_verified_attestation, which
+    re-runs the full validation itself: the policy engine's
+    ATTESTED transition accepts nothing else."""
+    return evidence.issue_verified_attestation(
+        bundle,
+        expected_pq_algorithm=expected_pq_algorithm,
+        expected_network=expected_network)

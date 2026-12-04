@@ -78,6 +78,8 @@ from .commitment import parse_op_return_script
 __all__ = [
     "VerificationResult", "LEVEL_CRYPTOGRAPHIC",
     "LEVEL_ANCHORED", "LEVEL_CONFIRMED",
+    "UTXO_CLAIM_SIGNED", "UTXO_EXISTENCE_CONFIRMED",
+    "UTXO_UNSPENT_CONFIRMED", "verify_utxo_claim",
     "verify_cryptographic_bundle", "verify_anchored_claim",
     "verify_confirmed_claim", "verify_bundle",
     "verify_bundle_file", "load_observer", "main",
@@ -86,6 +88,16 @@ __all__ = [
 LEVEL_CRYPTOGRAPHIC = "CRYPTOGRAPHIC"
 LEVEL_ANCHORED = "ANCHORED"
 LEVEL_CONFIRMED = "CONFIRMED"
+
+# UTXO-level claim verification levels. A UTXO_LEVEL bundle
+# makes a claim about one specific outpoint, and three
+# different facts can be established about it, in increasing
+# strength. They are reported separately and never blurred:
+UTXO_CLAIM_SIGNED = "UTXO_CLAIM_SIGNED"
+UTXO_EXISTENCE_CONFIRMED = "UTXO_EXISTENCE_CONFIRMED"
+UTXO_UNSPENT_CONFIRMED = "UTXO_UNSPENT_CONFIRMED"
+_UTXO_LEVEL_ORDER = (UTXO_CLAIM_SIGNED, UTXO_EXISTENCE_CONFIRMED,
+                     UTXO_UNSPENT_CONFIRMED)
 
 
 @dataclass
@@ -270,6 +282,82 @@ def verify_confirmed_claim(bundle: dict, observer,
         "cryptographic validity verified; anchor observed "
         "in block %s at height %d, depth %d >= required %d"
         % (obs.block_hash, obs.block_height, depth, required)])
+
+
+def verify_utxo_claim(bundle: dict, observer=None,
+                      require: str = UTXO_CLAIM_SIGNED,
+                      expected_pq_algorithm: str = None,
+                      expected_network: str = None
+                      ) -> VerificationResult:
+    """Verify a UTXO_LEVEL claim, level by level:
+
+    * ``UTXO_CLAIM_SIGNED`` - the bundle is a UTXO_LEVEL
+      record and passes full cryptographic validation: the
+      claim about the outpoint is genuinely signed by both
+      keys. A signed claim alone establishes NOTHING about
+      the outpoint on-chain, and this function never reports
+      it as more.
+    * ``UTXO_EXISTENCE_CONFIRMED`` - additionally, a chain
+      observer reports the outpoint's creating transaction
+      in a block: the outpoint exists (or existed).
+    * ``UTXO_UNSPENT_CONFIRMED`` - additionally, the
+      observer reports the outpoint currently unspent.
+
+    The two higher levels REQUIRE chain-observer evidence:
+    without an observer, or without an observation, the
+    result stops at UTXO_CLAIM_SIGNED. ``require`` names the
+    level the caller needs; the result is ok only when the
+    established level is at least the required one, and its
+    ``level`` always names the level actually established."""
+    if require not in _UTXO_LEVEL_ORDER:
+        raise ValueError("unknown UTXO level %r" % (require,))
+    record, _anchor, reasons = _cryptographic_checks(
+        bundle, expected_pq_algorithm, expected_network)
+    if record is None or reasons:
+        return VerificationResult(False, UTXO_CLAIM_SIGNED,
+                                  reasons or
+                                  ["bundle has no record"])
+    if record.get("claim_type") != att.UTXO_LEVEL:
+        return VerificationResult(False, UTXO_CLAIM_SIGNED, [
+            "record is %s, not UTXO_LEVEL: it binds no "
+            "specific outpoint" % record.get("claim_type")])
+    established = UTXO_CLAIM_SIGNED
+    notes = ["claim is genuinely signed (both authorisations "
+             "verified) and binds outpoint %s:%s. This alone "
+             "establishes nothing about the outpoint on-chain"
+             % (record["outpoint"]["txid"],
+                record["outpoint"]["vout"])]
+    if observer is not None:
+        obs = observer.outpoint_observation(
+            record["outpoint"]["txid"],
+            int(record["outpoint"]["vout"]))
+        if obs is not None and obs.get("exists"):
+            established = UTXO_EXISTENCE_CONFIRMED
+            notes.append(
+                "the outpoint's creating transaction is "
+                "observed in block %s: the outpoint exists"
+                % obs.get("block_hash"))
+            if not obs.get("spent", True):
+                established = UTXO_UNSPENT_CONFIRMED
+                notes.append("the observer reports the "
+                             "outpoint currently unspent")
+            else:
+                notes.append("the observer reports the "
+                             "outpoint SPENT: unspent is NOT "
+                             "confirmed")
+        else:
+            notes.append("the observer does not report the "
+                         "outpoint's creating transaction: "
+                         "existence is NOT confirmed")
+    else:
+        notes.append("no chain observer supplied: existence "
+                     "and unspent status are NOT confirmed")
+    ok = _UTXO_LEVEL_ORDER.index(established) \
+        >= _UTXO_LEVEL_ORDER.index(require)
+    if not ok:
+        notes.append("required level %s was not established "
+                     "(established: %s)" % (require, established))
+    return VerificationResult(ok, established, notes)
 
 
 # ---- backwards-compatible tuple API ----

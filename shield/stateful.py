@@ -228,6 +228,15 @@ class ReservationJournal:
         return _sha256(b"QS-STATE-ANCHOR" + head
                        + count.to_bytes(8, "big"))
 
+    def reserved_index_at(self, count: int) -> int:
+        """The key index reserved by the ``count``-th entry
+        (1-based count of entries). Raises ValueError when
+        the journal holds fewer than ``count`` entries."""
+        if count < 1 or count > len(self._entries):
+            raise ValueError("entry count %d outside journal"
+                             % count)
+        return int(self._entries[count - 1]["index"])
+
     def entry_hash_at(self, count: int) -> bytes:
         """The journal head after exactly ``count`` entries -
         the historical head, even when the live journal is

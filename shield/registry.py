@@ -154,6 +154,12 @@ class ClaimsRegistry:
         self._observer = observer
         self._claims = []            # every stored claim, in order
         self._standing = {}          # reference -> standing claim
+        self._last_height = None     # last height depths were
+                                     # computed at (export/rebuild)
+        self._events = []            # ordered register/update
+                                     # log: the deterministic
+                                     # input history rebuild
+                                     # replays
 
     # -- helpers --
     def _depth(self, claim, current_height):
@@ -248,6 +254,36 @@ class ClaimsRegistry:
             claim["anchor_height"] = obs.block_height
             claim["anchor_block_hash"] = obs.block_hash
 
+    # -- event log (deterministic rebuild) --
+    def _observer_snapshot(self):
+        """The observer's current facts for every anchor
+        txid this registry has seen, in StaticChainObserver
+        facts form (None value = not currently observed).
+        None when the registry has no observer."""
+        if self._observer is None:
+            return None
+        anchors = {}
+        for c in self._claims:
+            txid = c["anchor_txid"]
+            if txid is None or txid in anchors:
+                continue
+            o = self._observer.anchor_observation(txid)
+            anchors[txid] = None if o is None else {
+                "anchor": o.anchor.hex(),
+                "height": o.block_height,
+                "block_hash": o.block_hash,
+                "source_outpoint": o.source_outpoint,
+                "destination_script_pubkey":
+                    o.destination_script_pubkey,
+                "destination_output_index":
+                    o.destination_output_index}
+        return {"height": self._observer.current_height(),
+                "anchors": anchors}
+
+    def _record_event(self, event: dict) -> None:
+        event["observer"] = self._observer_snapshot()
+        self._events.append(event)
+
     # -- registration --
     def register(self, bundle: dict, anchor_txid: str = None,
                  anchor_height: int = None,
@@ -293,6 +329,8 @@ class ClaimsRegistry:
             else:
                 anchor_height = None
             current_height = self._observer.current_height()
+        if current_height is not None:
+            self._last_height = current_height
         reference = att.claim_reference(record).hex()
         claim = {
             "reference": reference,
@@ -314,6 +352,11 @@ class ClaimsRegistry:
             self._standing[reference] = claim
             self._claims.append(claim)
             self._refresh_status(claim, current_height)
+            self._record_event({
+                "op": "register", "bundle": bundle,
+                "anchor_txid": anchor_txid,
+                "anchor_height": anchor_height,
+                "current_height": current_height})
             return claim
         # A standing claim exists: decide the relationship.
         new_pq = record["pq_key_hash"]
@@ -328,11 +371,21 @@ class ClaimsRegistry:
             self._claims.append(claim)
             self._refresh_status(claim, current_height)
             self._settle(reference)
+            self._record_event({
+                "op": "register", "bundle": bundle,
+                "anchor_txid": anchor_txid,
+                "anchor_height": anchor_height,
+                "current_height": current_height})
             return claim
         # Valid but unauthorised to take over: contested.
         claim["status"] = CONTESTED
         standing["contested"] = True
         self._claims.append(claim)
+        self._record_event({
+            "op": "register", "bundle": bundle,
+            "anchor_txid": anchor_txid,
+            "anchor_height": anchor_height,
+            "current_height": current_height})
         return claim
 
     # -- depth tracking --
@@ -351,33 +404,157 @@ class ClaimsRegistry:
             raise ValueError(
                 "current_height is required for an "
                 "observer-less registry")
+        self._last_height = current_height
         for claim in self._claims:
             if claim["status"] in (PENDING, ACTIVE, SUSPENDED,
                                    SUPERSEDED):
                 self._refresh_status(claim, current_height)
         for reference in list(self._standing):
             self._settle(reference)
+        self._record_event({"op": "update_depth",
+                            "current_height": current_height})
 
     # -- evidence --
     def evidence_for(self, reference: str):
         """Typed evidence (shield.evidence.ConfirmedRegistryClaim)
         that the standing claim for ``reference`` is ACTIVE -
-        or None. This is the only minting path for that
-        evidence type, and it is issued only while the claim
-        actually stands at its required depth."""
-        claim = self._standing.get(reference)
-        if claim is None or claim["status"] != ACTIVE:
-            return None
-        return ev.ConfirmedRegistryClaim._mint(
-            claim_reference=reference,
-            anchor=claim["anchor"],
-            network=self.network,
-            pq_algorithm=claim["bundle"]["record"]
-            ["pq_algorithm"],
-            depth=claim["depth"],
-            required_depth=self._required(claim),
-            anchor_txid=claim["anchor_txid"],
-            anchor_block_hash=claim["anchor_block_hash"])
+        or None. Issuance goes through
+        shield.evidence.issue_confirmed_registry_claim, which
+        reads this registry's live state itself: the evidence
+        exists only while the claim actually stands at its
+        required depth."""
+        return ev.issue_confirmed_registry_claim(self, reference)
+
+    # -- deterministic export / rebuild --
+    def state_digest(self) -> str:
+        """A canonical digest of the registry's decision
+        state: every claim's reference, anchor, status,
+        depth, contest flag and succession links, plus the
+        standing map. Two registries with the same digest
+        have reached the same decisions from the same
+        inputs."""
+        import hashlib
+        import json
+        claims = [{
+            "reference": c["reference"],
+            "anchor": c["anchor"],
+            "status": c["status"],
+            "depth": c["depth"],
+            "contested": c["contested"],
+            "supersedes": c["supersedes"],
+            "succeeds": c["succeeds"],
+            "anchor_txid": c["anchor_txid"],
+            "anchor_height": c["anchor_height"],
+            "anchor_block_hash": c["anchor_block_hash"],
+        } for c in self._claims]
+        standing = {ref: c["anchor"]
+                    for ref, c in self._standing.items()}
+        blob = json.dumps(
+            {"network": self.network,
+             "min_confirmations": self.min_confirmations,
+             "accepted_algorithms": list(self.accepted_algorithms),
+             "claims": claims, "standing": standing},
+            sort_keys=True).encode("utf-8")
+        return hashlib.sha256(blob).hexdigest()
+
+    def export_state(self) -> dict:
+        """Export everything needed to rebuild this registry
+        deterministically: its configuration, the
+        authenticated claim bundles in registration order
+        (with the anchor facts registration used), and the
+        chain observations an observer-backed registry was
+        judged against. The export contains only data the
+        registry itself verified - bundles were
+        cryptographically validated at registration, and
+        rebuild re-validates them."""
+        entries = []
+        for c in self._claims:
+            if c["status"] == CONTESTED:
+                relationship = "contested"
+            elif c.get("succeeds") is not None:
+                relationship = "successor"
+            else:
+                relationship = "standing"
+            entries.append({
+                "bundle": c["bundle"],
+                "anchor_txid": c["anchor_txid"],
+                "anchor_height": c["anchor_height"],
+                "anchor_block_hash": c["anchor_block_hash"],
+                "relationship": relationship,
+            })
+        observations = None
+        if self._observer is not None:
+            obs = self._observer
+            anchors = {}
+            for c in self._claims:
+                if c["anchor_txid"] is None:
+                    continue
+                o = obs.anchor_observation(c["anchor_txid"])
+                if o is not None:
+                    anchors[c["anchor_txid"]] = {
+                        "anchor": o.anchor.hex(),
+                        "height": o.block_height,
+                        "block_hash": o.block_hash,
+                        "source_outpoint": o.source_outpoint,
+                        "destination_script_pubkey":
+                            o.destination_script_pubkey,
+                        "destination_output_index":
+                            o.destination_output_index}
+            observations = {"height": obs.current_height(),
+                            "anchors": anchors}
+        return {
+            "network": self.network,
+            "min_confirmations": self.min_confirmations,
+            "accepted_algorithms": list(self.accepted_algorithms),
+            "current_height": self._last_height,
+            "claims": entries,
+            "observations": observations,
+            "events": self._events,
+        }
+
+    @classmethod
+    def rebuild(cls, exported: dict, observer=None):
+        """Reconstruct a registry from ``export_state``
+        output by replaying its recorded input history:
+        every registration (each bundle re-validated
+        cryptographically - the export is data, not
+        authority) and every depth update, in the original
+        order, against the observer facts recorded at each
+        step. Registry state is a deterministic function of
+        that history - including history-dependent outcomes
+        like a promotion at one height followed by a reorg
+        suspension at a lower one - so the rebuilt
+        registry's ``state_digest`` equals the original's."""
+        from . import chain as _chain
+        events = exported.get("events") or []
+        if observer is None and any(
+                e.get("observer") for e in events):
+            observer = _chain.StaticChainObserver(
+                network=exported["network"])
+        registry = cls(
+            network=exported["network"],
+            min_confirmations=exported["min_confirmations"],
+            accepted_algorithms=tuple(
+                exported["accepted_algorithms"]),
+            observer=observer)
+        for event in events:
+            snapshot = event.get("observer")
+            if observer is not None and snapshot is not None \
+                    and hasattr(observer, "load_facts"):
+                observer.load_facts(snapshot)
+            if event["op"] == "register":
+                if observer is not None:
+                    registry.register(
+                        event["bundle"],
+                        anchor_txid=event["anchor_txid"])
+                else:
+                    registry.register(
+                        event["bundle"],
+                        anchor_height=event["anchor_height"],
+                        current_height=event["current_height"])
+            elif event["op"] == "update_depth":
+                registry.update_depth(event["current_height"])
+        return registry
 
     # -- queries --
     def standing_claim(self, reference: str):

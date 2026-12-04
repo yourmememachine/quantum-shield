@@ -155,21 +155,31 @@ change addresses, and fees that confirm quickly).
    pre-commits to the hash of the next PQ key, forming a
    verifiable chain. A burned or lost key rotates to the
    pre-committed successor instead of stranding the claim.
+   A succession proof authenticates the chain, not just its
+   hash links: every link's rotation signature, the genesis
+   link's binding to the original attestation, and every
+   link's on-chain anchor are all verified before the proof
+   is issued.
 8. **Policy engine + migration state machine**
    (`shield/policy.py`): stay / sweep / inspect decisions, the
    standing rules, an emergency migration plan structure, and
    the lifecycle Unassessed, Assessed, Attested, PQReady,
    Migrating, Migrated (plus Conflict / Failed). Transitions
    take **typed evidence, not booleans** (`shield/evidence.py`):
-   each evidence object can only be minted by the component
-   that performed the verification, and is checked for naming
-   this claim before it moves the tracker. Every plan
+   each evidence object is issued only by an issuer function
+   that re-verifies the primary artefacts behind it, carries
+   a content hash over its fields, and is re-validated at
+   decision time - the tracker checks the full claim
+   identity the evidence names, and the capability boundary
+   re-checks the activation table, which is the authority:
+   an object the table does not back establishes nothing.
+   Every plan
    and report carries the capability boundary in writing:
    **PQ-COMMITTED** (evidence exists - true today) is not
    **PQ-SPENDABLE** (spending under PQ authorisation -
    requires Bitcoin consensus support; false today. It is
    established only by a ConsensusCapabilityProof, and no
-   code path in this package can mint one for mainnet,
+   code path in this package can issue one for mainnet,
    because no PQ output type has activated - the Migrating
    transition is unreachable until one does).
 9. **Standalone verifier** (`shield/verify.py`): validates a
@@ -184,6 +194,12 @@ change addresses, and fees that confirm quickly).
    for a bundle that was never anchored. The verifier pins
    the PQ suite and the network out of band; a bundle cannot
    select the algorithm or network it is verified under.
+   UTXO-level claims are levelled separately -
+   UTXO_CLAIM_SIGNED (genuinely signed; establishes nothing
+   on-chain), UTXO_EXISTENCE_CONFIRMED and
+   UTXO_UNSPENT_CONFIRMED (both requiring chain-observer
+   evidence) - and a signed claim is never reported as
+   existence-confirmed.
 
 ### What an attestation proves - precisely
 
@@ -253,12 +269,23 @@ a few thousand SHA-256 compressions per operation.
 
 ## Limits - stated plainly
 
-* **Status: research implementation (v0.3 prototype).** The
+* **Status: research implementation (v0.4 prototype).** The
   pure-Python cryptography is not constant-time; the package
   has been through several design revisions - not an audit -
   and it must not protect real funds. The current record
   revision is wire-incompatible with earlier bundles:
   they fail strict format validation and are rejected.
+  The v0.4 revision closes the authorization-integrity
+  defects found in v0.3: evidence objects are now issued
+  only after re-verification and are re-validated against
+  primary sources at decision time (the activation table,
+  not an object, decides PQ-SPENDABLE); succession proofs
+  now authenticate - every rotation signature, the genesis
+  binding, and every link's anchor are checked, and the
+  full claim identity is compared; and an XMSS signer's
+  state checkpoint is verified as a unit (journal prefix,
+  public root, leaf index) before an anchored signer is
+  reopened.
 * This layer cannot change Bitcoin's consensus rules. Nothing
   here makes an on-chain spend quantum-resistant; spends are
   still ECDSA/Schnorr until Bitcoin adopts post-quantum outputs.

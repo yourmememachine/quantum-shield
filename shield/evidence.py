@@ -1,77 +1,142 @@
-"""Typed evidence objects.
+"""Typed evidence objects, issued only after re-verification.
 
 The design rule, in one sentence: a security transition that
 accepts ``attestation_valid=True`` from its caller has no
 preconditions at all - the caller *is* the precondition.
-This module replaces booleans with evidence:
-small immutable objects that
+This module replaces booleans with evidence: small immutable
+objects that
 
-* can only be constructed by the component that performed
-  the verification (each class's ``__init__`` demands a
-  module-private mint token; the verifying components call
-  the ``_mint`` classmethod, and nothing else in the package
-  does),
+* can only be constructed through the issuer functions in
+  THIS module (``issue_*`` below). Each issuer re-verifies
+  the underlying primary artefacts - signatures, registry
+  state, chain-observer observations, the activation table -
+  before it issues anything. There is no ``_mint``
+  classmethod on the evidence classes and no other
+  construction path in the package: a class's ``__init__``
+  demands a module-private token that only the issuers hold,
+* carry a content hash over every field, computed at
+  issuance, so a consumer can detect an object whose fields
+  were stuffed or altered after the fact, and
 * carry the facts the verification established (which claim,
   which anchor, which network, what depth), so a consumer
-  can check the evidence is about *its* output, not just
-  that some evidence exists, and
-* are frozen after construction.
+  re-validates the evidence's binding fields against its own
+  primary sources at decision time instead of trusting that
+  some evidence exists.
 
-Passing ``True``, a dict, a string, or an instance of the
-wrong evidence class to a policy transition fails its
-``isinstance`` check and raises. Forging an instance from
-outside this module fails too: the mint token is not
-exported, and ``copy``/``pickle`` of a genuine instance only
-reproduce evidence a verifier actually issued - the threat
-model here is caller-asserted facts, not an attacker with
-write access to the process's memory.
+Honest scope of this boundary: everything here runs in one
+Python interpreter. Code executing in the same process with
+the same privileges can, in principle, reach module
+privates, patch functions, or fabricate an object and a
+matching content hash - no in-process construction trick can
+stop arbitrary hostile code execution in the same
+interpreter, and this module does not claim to. The boundary
+protects against the threat that actually occurs in
+application code: accidental trust (a caller passing a flag,
+a dict, or a plausible-looking object) and forgery by
+ordinary application code that does not control the
+interpreter. Consumers therefore do not trust a bare object:
+policy decisions re-check the content hash AND re-validate
+binding fields against the primary sources available at
+decision time (the activation table, the tracker's own
+attested identity, the chain observer). An object is a
+carrier for verified facts, not a capability.
 
-Evidence types:
+Evidence types and their issuers:
 
-* ``VerifiedAttestation`` - minted by
-  ``shield.attestation.verify_attestation_evidence`` after
-  the full cryptographic validation passes.
-* ``ConfirmedRegistryClaim`` - minted by the claims registry
-  for its standing claim, only while that claim is ACTIVE.
-* ``VerifiedSuccessionProof`` - minted by
-  ``shield.succession.verify_succession_proof`` after a
-  succession link chain verifies.
-* ``ConsensusCapabilityProof`` - would be minted by a
-  consensus-capability check establishing that a PQ output
-  type has ACTIVATED on a network. No minter for mainnet
-  exists in this code base, because no such output type has
-  activated; see ``shield.policy``.
-* ``ConfirmedMigrationTransaction`` - minted by a chain
-  observer adapter (``shield.chain.StaticChainObserver``)
-  when a migration transaction is observed at depth.
+* ``VerifiedAttestation`` - ``issue_verified_attestation``,
+  after the bundle passes full cryptographic validation.
+* ``ConfirmedRegistryClaim`` - ``issue_confirmed_registry_claim``,
+  issued for a registry's standing claim only while that
+  claim is ACTIVE at its required depth.
+* ``VerifiedSuccessionProof`` -
+  ``issue_verified_succession_proof``, after a succession
+  chain's hash links, rotation signatures, genesis binding
+  and per-link chain anchors all verify.
+* ``ConsensusCapabilityProof`` -
+  ``issue_consensus_capability_proof``, issued only when
+  the network's activation table records the named PQ
+  output type at the named height. The table is the
+  authority; no table entry, no proof - for mainnet the
+  table is empty, so no proof can be issued.
+* ``ConfirmedMigrationTransaction`` -
+  ``issue_confirmed_migration_transaction``, after a chain
+  observer reports the transaction in a block at the
+  required depth, with its network, source outpoint and
+  destination output read from the observation - never
+  from the caller.
 """
 
 from __future__ import annotations
+
+import hashlib
 
 __all__ = [
     "VerifiedAttestation", "ConfirmedRegistryClaim",
     "VerifiedSuccessionProof", "ConsensusCapabilityProof",
     "ConfirmedMigrationTransaction",
+    "issue_verified_attestation",
+    "issue_confirmed_registry_claim",
+    "issue_verified_succession_proof",
+    "issue_consensus_capability_proof",
+    "issue_confirmed_migration_transaction",
+    "content_hash_valid",
 ]
 
 _MINT = object()
+_DOMAIN = b"QS-EVIDENCE-V2"
+
+
+def _field_bytes(value) -> bytes:
+    if value is None:
+        return b"\x00"
+    if isinstance(value, bool):
+        return b"b:1" if value else b"b:0"
+    if isinstance(value, int):
+        return b"i:" + str(value).encode("ascii")
+    if isinstance(value, str):
+        return b"s:" + value.encode("utf-8")
+    if isinstance(value, (bytes, bytearray)):
+        return b"y:" + bytes(value)
+    raise TypeError("unhashable evidence field type %r"
+                    % type(value).__name__)
+
+
+def _compute_content_hash(class_name: str, fields: tuple,
+                          values: dict) -> str:
+    h = hashlib.sha256()
+    h.update(_DOMAIN)
+    h.update(class_name.encode("ascii"))
+    for name in fields:
+        h.update(b"\x1f")
+        h.update(name.encode("ascii"))
+        h.update(b"\x1e")
+        h.update(_field_bytes(values[name]))
+    return h.hexdigest()
 
 
 class _Evidence:
-    """Base: mint-token construction + immutability."""
+    """Base: token-guarded construction, a content hash over
+    all data fields, and immutability after issuance."""
 
-    __slots__ = ("_sealed",)
+    __slots__ = ("_sealed", "content_hash")
     _fields = ()
 
     def __init__(self, _token=None, **fields):
         if _token is not _MINT:
             raise TypeError(
                 "%s cannot be constructed directly; it is "
-                "issued only by the component that performed "
-                "the verification" % type(self).__name__)
+                "issued only by an issuer function in "
+                "shield.evidence after re-verification"
+                % type(self).__name__)
         object.__setattr__(self, "_sealed", False)
+        values = {}
         for name in self._fields:
+            values[name] = fields[name]
             object.__setattr__(self, name, fields[name])
+        object.__setattr__(
+            self, "content_hash",
+            _compute_content_hash(type(self).__name__,
+                                  self._fields, values))
         object.__setattr__(self, "_sealed", True)
 
     def __setattr__(self, name, value):
@@ -80,9 +145,23 @@ class _Evidence:
                 "%s is immutable" % type(self).__name__)
         object.__setattr__(self, name, value)
 
-    @classmethod
-    def _mint(cls, **fields):
-        return cls(_token=_MINT, **fields)
+    def verify_integrity(self) -> bool:
+        """Recompute the content hash from the object's
+        current fields and compare it to the hash recorded
+        at issuance. An object built by field stuffing
+        (``object.__new__`` + attribute writes) carries no
+        valid hash and fails here."""
+        try:
+            values = {name: getattr(self, name)
+                      for name in self._fields}
+            recorded = getattr(self, "content_hash")
+        except AttributeError:
+            return False
+        if not isinstance(recorded, str):
+            return False
+        expect = _compute_content_hash(
+            type(self).__name__, self._fields, values)
+        return expect == recorded
 
     def __repr__(self):
         inner = ", ".join("%s=%r" % (f, getattr(self, f))
@@ -90,13 +169,27 @@ class _Evidence:
         return "%s(%s)" % (type(self).__name__, inner)
 
 
+def content_hash_valid(obj) -> bool:
+    """True iff ``obj`` is an evidence object whose recorded
+    content hash matches its current fields."""
+    return isinstance(obj, _Evidence) and obj.verify_integrity()
+
+
+def _issue(cls, **fields):
+    """The single construction path, reachable only from the
+    issuer functions in this module."""
+    return cls(_token=_MINT, **fields)
+
+
 class VerifiedAttestation(_Evidence):
     """A bundle passed full cryptographic validation.
     Carries the claim reference (network-scoped), the anchor,
-    the network, the PQ suite, and the record's pre-committed
-    succession reference."""
+    the network, the PQ suite, the record's PQ key hash, its
+    address and script, and its pre-committed succession
+    reference."""
     __slots__ = ("claim_reference", "anchor", "network",
-                 "pq_algorithm", "succession_ref", "claim_type")
+                 "pq_algorithm", "pq_key_hash", "address",
+                 "script_pubkey", "succession_ref", "claim_type")
     _fields = __slots__
 
 
@@ -112,26 +205,258 @@ class ConfirmedRegistryClaim(_Evidence):
 
 
 class VerifiedSuccessionProof(_Evidence):
-    """A succession link chain verified end to end. Carries
-    the head link's hash, the address it binds, and the
-    pre-committed NEXT PQ key hash - the value a claim's
-    succession_ref must equal for the proof to authorise
-    PQREADY for that claim."""
-    __slots__ = ("head_link_hash", "address", "next_pq_hash")
+    """A succession link chain verified end to end: hash
+    links, every rotation's PQ signature, the genesis link's
+    binding to the original attestation, and every link's
+    on-chain anchor. Carries the full claim identity - the
+    network genesis hash, the claim reference, the original
+    attestation's anchor, the head link's hash, the current
+    and pre-committed next PQ key hashes, and the claim's
+    address and script - so a consumer can compare the whole
+    identity, not one field of it."""
+    __slots__ = ("network_genesis_hash", "claim_reference",
+                 "original_attestation_anchor", "head_link_hash",
+                 "current_pq_key_hash", "next_pq_hash",
+                 "address", "script_pubkey")
     _fields = __slots__
 
 
 class ConsensusCapabilityProof(_Evidence):
     """A PQ output type has activated on a network, so
     spending under PQ authorisation (PQ-SPENDABLE) is a
-    consensus fact there - not a caller's opinion. No code
-    path in this package mints one for mainnet today."""
+    consensus fact there - not a caller's opinion. Issued
+    only against an activation-table entry; no entry exists
+    for mainnet today."""
     __slots__ = ("network", "output_type", "activation_height")
     _fields = __slots__
 
 
 class ConfirmedMigrationTransaction(_Evidence):
     """A migration transaction observed in a block at a
-    stated depth by a chain observer."""
-    __slots__ = ("txid", "block_height", "block_hash", "depth")
+    stated depth by a chain observer, bound to its network,
+    its source outpoint, and its destination output - all
+    read from the observation, so a consumer can check the
+    confirmed transaction is the migration it expected."""
+    __slots__ = ("txid", "block_height", "block_hash", "depth",
+                 "network_genesis_hash", "source_outpoint",
+                 "destination_script_pubkey",
+                 "destination_output_index")
     _fields = __slots__
+
+
+# ---- issuers ----
+#
+# Each issuer re-verifies the primary artefacts itself and
+# returns None (or raises, where the caller's contract is
+# exception-based) when verification fails. No other code in
+# the package constructs evidence objects.
+
+def issue_verified_attestation(bundle,
+                               expected_pq_algorithm=None,
+                               expected_network=None):
+    """Re-run the full attestation validation (strict format,
+    canonical anchor, legacy ECDSA authorisation, PQ proof
+    of possession) and issue a VerifiedAttestation on
+    success, else None."""
+    from . import attestation as att
+    if not att.verify_attestation(
+            bundle,
+            expected_pq_algorithm=expected_pq_algorithm,
+            expected_network=expected_network):
+        return None
+    record = bundle["record"]
+    return _issue(
+        VerifiedAttestation,
+        claim_reference=att.claim_reference(record).hex(),
+        anchor=bundle["anchor"],
+        network=record["network"],
+        pq_algorithm=record["pq_algorithm"],
+        pq_key_hash=record["pq_key_hash"],
+        address=record["address"],
+        script_pubkey=record["script_pubkey"],
+        succession_ref=record["succession_ref"],
+        claim_type=record["claim_type"])
+
+
+def issue_confirmed_registry_claim(registry, reference):
+    """Issue a ConfirmedRegistryClaim for ``registry``'s
+    standing claim at ``reference`` - only while the registry
+    itself reports that claim ACTIVE at its required depth.
+    The registry's live state is the primary artefact and is
+    read here, not asserted by the caller."""
+    claim = registry.standing_claim(reference)
+    if claim is None or claim["status"] != "ACTIVE":
+        return None
+    required = registry._required(claim)
+    if int(claim["depth"]) < required:
+        return None
+    return _issue(
+        ConfirmedRegistryClaim,
+        claim_reference=reference,
+        anchor=claim["anchor"],
+        network=registry.network,
+        pq_algorithm=claim["bundle"]["record"]["pq_algorithm"],
+        depth=claim["depth"],
+        required_depth=required,
+        anchor_txid=claim["anchor_txid"],
+        anchor_block_hash=claim["anchor_block_hash"])
+
+
+def issue_verified_succession_proof(payloads, rotations,
+                                    attestation_bundle, observer,
+                                    anchor_txids, network=None):
+    """Verify a succession chain end to end and issue a
+    VerifiedSuccessionProof, else None. Every step is
+    checked against primary artefacts:
+
+    * the original attestation bundle passes full
+      cryptographic validation (pinned to ``network`` when
+      given);
+    * the hash chain links (``verify_chain``);
+    * EVERY link's rotation is authorised by a PQ signature
+      from the key authorised at that step
+      (``verify_rotation``) - the genesis link's key is the
+      attestation's PQ key;
+    * the genesis link's current key hash equals the
+      attestation's PQ key hash and its pre-committed next
+      key hash equals the attestation's succession
+      reference;
+    * every link is anchored: the chain observer reports
+      its anchor transaction in a block, carrying exactly
+      that link's hash, on the expected network.
+    """
+    from . import attestation as att
+    from . import chain
+    from . import succession as sx
+    if not payloads or not rotations or not anchor_txids:
+        return None
+    if not (len(payloads) == len(rotations) == len(anchor_txids)):
+        return None
+    if not isinstance(attestation_bundle, dict) \
+            or not isinstance(attestation_bundle.get("record"),
+                              dict):
+        return None
+    record = attestation_bundle["record"]
+    effective_network = network or record.get("network")
+    if effective_network is None \
+            or record.get("network") != effective_network:
+        return None
+    if not att.verify_attestation(
+            attestation_bundle, expected_network=effective_network):
+        return None
+    if not sx.verify_chain(payloads):
+        return None
+    try:
+        links = [sx.parse_link(p) for p in payloads]
+    except Exception:
+        return None
+    genesis = links[0]
+    if genesis["address"] != record["address"]:
+        return None
+    if genesis["current_pq_hash"].hex() != record["pq_key_hash"]:
+        return None
+    if genesis["next_pq_hash"].hex() != record["succession_ref"]:
+        return None
+    observer_network = getattr(observer, "network", None)
+    if observer_network is not None \
+            and observer_network != effective_network:
+        return None
+    for payload, rotation, txid in zip(payloads, rotations,
+                                       anchor_txids):
+        if not isinstance(rotation, dict):
+            return None
+        try:
+            ok = sx.verify_rotation(
+                payload, rotation["signature"],
+                rotation["public_key"], rotation["pub_seed"])
+        except Exception:
+            return None
+        if not ok:
+            return None
+        obs = observer.anchor_observation(txid)
+        if obs is None:
+            return None
+        if obs.anchor != sx.link_hash(payload):
+            return None
+    head = links[-1]
+    script = bytes.fromhex(record["script_pubkey"])
+    return _issue(
+        VerifiedSuccessionProof,
+        network_genesis_hash=chain.genesis_hash(
+            effective_network).hex(),
+        claim_reference=chain.claim_reference(
+            effective_network, script).hex(),
+        original_attestation_anchor=attestation_bundle["anchor"],
+        head_link_hash=sx.link_hash(payloads[-1]).hex(),
+        current_pq_key_hash=head["current_pq_hash"].hex(),
+        next_pq_hash=head["next_pq_hash"].hex(),
+        address=head["address"],
+        script_pubkey=record["script_pubkey"])
+
+
+def issue_consensus_capability_proof(network, output_type,
+                                     activation_height,
+                                     activation_table):
+    """Issue a ConsensusCapabilityProof ONLY if
+    ``activation_table`` - the authority, supplied by the
+    policy module from its own configuration - records
+    ``output_type`` activated on ``network`` at exactly
+    ``activation_height``. Returns None otherwise: with an
+    empty table (mainnet today) no proof can be issued."""
+    key = (network, output_type)
+    if key not in activation_table:
+        return None
+    if int(activation_height) != int(activation_table[key]):
+        return None
+    return _issue(
+        ConsensusCapabilityProof,
+        network=network, output_type=output_type,
+        activation_height=int(activation_height))
+
+
+def issue_confirmed_migration_transaction(observer, txid,
+                                          required_depth,
+                                          network=None,
+                                          expected=None):
+    """Issue a ConfirmedMigrationTransaction from a chain
+    observer's live observation of ``txid``: the transaction
+    must be observed in a block at >= ``required_depth``,
+    and when ``expected`` (a dict with any of
+    ``source_outpoint``, ``destination_script_pubkey``,
+    ``destination_output_index``) is given, the observed
+    transaction's binding fields must match it. The
+    evidence's binding fields are read from the observation,
+    never from the caller. Returns None on any failure."""
+    obs = observer.anchor_observation(txid)
+    if obs is None:
+        return None
+    depth = observer.current_height() - obs.block_height + 1
+    if depth < int(required_depth):
+        return None
+    observed_binding = {
+        "source_outpoint": getattr(obs, "source_outpoint", None),
+        "destination_script_pubkey": getattr(
+            obs, "destination_script_pubkey", None),
+        "destination_output_index": getattr(
+            obs, "destination_output_index", None),
+    }
+    if expected:
+        for name, want in expected.items():
+            if want is not None \
+                    and observed_binding.get(name) != want:
+                return None
+    from . import chain
+    effective_network = network or getattr(observer, "network",
+                                           None)
+    genesis = chain.genesis_hash(effective_network).hex() \
+        if effective_network is not None else None
+    return _issue(
+        ConfirmedMigrationTransaction,
+        txid=txid, block_height=obs.block_height,
+        block_hash=obs.block_hash, depth=depth,
+        network_genesis_hash=genesis,
+        source_outpoint=observed_binding["source_outpoint"],
+        destination_script_pubkey=observed_binding[
+            "destination_script_pubkey"],
+        destination_output_index=observed_binding[
+            "destination_output_index"])

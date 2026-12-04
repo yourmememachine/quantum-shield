@@ -128,31 +128,66 @@ def verify_chain(payloads) -> bool:
     return True
 
 
-def verify_succession_proof(payloads):
-    """verify_chain, returning typed evidence
+def verify_succession_proof(payloads, rotations,
+                            attestation_bundle, observer,
+                            anchor_txids, network=None):
+    """Full succession verification, returning typed evidence
     (shield.evidence.VerifiedSuccessionProof) on success and
-    None on failure. The evidence carries the chain head's
-    pre-committed NEXT PQ key hash - the value a claim's
-    succession_ref must equal for this proof to speak for
-    that claim. This is the only minting path for that
-    evidence type."""
-    if not payloads or not verify_chain(payloads):
-        return None
-    head = parse_link(payloads[-1])
-    return evidence.VerifiedSuccessionProof._mint(
-        head_link_hash=link_hash(payloads[-1]).hex(),
-        address=head["address"],
-        next_pq_hash=head["next_pq_hash"].hex())
+    None on failure.
+
+    A hash chain alone authenticates nothing - it proves the
+    links point at each other, not that anyone authorised
+    them. This verifier therefore requires, for the chain to
+    speak for a claim:
+
+    * the original attestation bundle, which must pass full
+      cryptographic validation;
+    * one rotation authorisation per link (``rotations``,
+      parallel to ``payloads``): a PQ signature over the
+      link's hash by the key authorised at that step - for
+      the genesis link, the attestation's own PQ key; for
+      each later link, the key its predecessor pre-committed
+      as next;
+    * the genesis link's binding to that attestation: its
+      current key hash is the attestation's PQ key hash and
+      its pre-committed next key hash is the attestation's
+      succession reference;
+    * one anchor transaction per link (``anchor_txids``,
+      parallel), each observed in a block by ``observer``
+      carrying exactly that link's hash, on the expected
+      network.
+
+    Issuance goes through
+    shield.evidence.issue_verified_succession_proof, which
+    performs these checks against the primary artefacts.
+    The evidence carries the full claim identity - network
+    genesis hash, claim reference, original attestation
+    anchor, head link hash, current and next PQ key hashes,
+    address and script - so a consumer compares the whole
+    identity, not one field."""
+    return evidence.issue_verified_succession_proof(
+        payloads, rotations, attestation_bundle, observer,
+        anchor_txids, network=network)
 
 
 def verify_rotation(new_payload: bytes, signature: bytes,
                     public_key: bytes, pub_seed: bytes) -> bool:
-    """Verify that the controller of the pre-committed next key has
-    authorised a rotation link: the public key must hash to the new
-    link's current key hash, and the WOTS+ signature must verify
-    over the new link's hash."""
+    """Verify that the controller of the key named by a link
+    has authorised that link: the public key must hash to
+    the link's current key hash, and the PQ signature must
+    verify over the link's hash. The signature scheme is
+    selected by the public key's shape: a WOTS+ public key
+    (with its pub seed) verifies under WOTS+; a 64-byte XMSS
+    public key verifies under XMSS (the persistent
+    credential - it may sign many links; a WOTS+ key signs
+    exactly one, ever)."""
+    from . import xmss as _xmss
     parsed = parse_link(new_payload)
-    if wots.public_key_hash(public_key) != parsed["current_pq_hash"]:
+    import hashlib as _hl
+    if _hl.sha256(public_key).digest() != parsed["current_pq_hash"]:
         return False
+    if len(public_key) == 64:   # XMSS: root || pub seed
+        return _xmss.verify(link_hash(new_payload), signature,
+                            public_key)
     return wots.verify(link_hash(new_payload), signature,
                        public_key, pub_seed)

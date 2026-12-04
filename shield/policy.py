@@ -17,7 +17,160 @@ the structure of a pre-signed emergency migration plan.
 from __future__ import annotations
 
 __all__ = ["protection_plan", "render_plan",
-           "emergency_migration_plan"]
+           "emergency_migration_plan", "capability_status",
+           "MigrationTracker", "TransitionError",
+           "UNASSESSED", "ASSESSED", "ATTESTED", "PQREADY",
+           "MIGRATING", "MIGRATED", "CONFLICT", "FAILED"]
+
+
+# ---- capability boundary (WAR_ROOM.md finding 6) ----
+#
+# Two capabilities are never blurred in any plan or report this
+# module produces:
+#   PQ-COMMITTED: post-quantum EVIDENCE exists (attestations
+#     anchored, PQ keys committed). True today; it authorises
+#     nothing on-chain.
+#   PQ-SPENDABLE: coins can be SPENT under post-quantum
+#     authorisation. Requires Bitcoin consensus support for a
+#     PQ output type. False today; becomes true only if/when a
+#     PQ output activates (e.g. a BIP-360-class soft fork).
+
+def capability_status(pq_spendable: bool = False) -> dict:
+    return {
+        "capability": "PQ-SPENDABLE" if pq_spendable
+                      else "PQ-COMMITTED",
+        "pq_committed": True,
+        "pq_spendable": bool(pq_spendable),
+        "pq_spendable_note": (
+            "Bitcoin consensus recognises a post-quantum spend "
+            "condition for this output."
+            if pq_spendable else
+            "Bitcoin consensus does not currently recognise any "
+            "post-quantum spend condition. Everything in this "
+            "system is evidence and preparation (PQ-COMMITTED), "
+            "not spend authorisation."),
+    }
+
+
+# ---- migration state machine (WAR_ROOM.md finding 6) ----
+
+UNASSESSED = "UNASSESSED"
+ASSESSED = "ASSESSED"
+ATTESTED = "ATTESTED"
+PQREADY = "PQREADY"
+MIGRATING = "MIGRATING"
+MIGRATED = "MIGRATED"
+CONFLICT = "CONFLICT"
+FAILED = "FAILED"
+
+
+class TransitionError(Exception):
+    """Raised when a migration transition's cryptographic
+    preconditions are not met."""
+
+
+class MigrationTracker:
+    """Per-output migration lifecycle with explicit
+    preconditions per transition:
+
+    UNASSESSED --assess(scanner result)--> ASSESSED
+    ASSESSED   --attest(valid attestation)--> ATTESTED
+    ATTESTED   --pq_ready(claim ACTIVE + succession committed)-->
+                 PQREADY
+    PQREADY    --begin_migration(consensus PQ output exists)-->
+                 MIGRATING        [impossible today, by design]
+    MIGRATING  --complete(depth >= required)--> MIGRATED
+    any non-terminal state --flag_conflict--> CONFLICT
+    any state  --fail--> FAILED
+    """
+
+    def __init__(self, reference: str):
+        self.reference = reference
+        self.state = UNASSESSED
+        self.history = []
+        self._pq_spendable = False
+
+    def _go(self, new_state, note):
+        self.history.append(
+            {"from": self.state, "to": new_state, "note": note})
+        self.state = new_state
+
+    def _require(self, *states):
+        if self.state not in states:
+            raise TransitionError(
+                "transition requires state %s, currently %s"
+                % (" or ".join(states), self.state))
+
+    def assess(self, scanner_result: dict):
+        self._require(UNASSESSED)
+        if not isinstance(scanner_result, dict) \
+                or "class" not in scanner_result \
+                or scanner_result.get("class") == "INVALID":
+            raise TransitionError(
+                "assess requires a scanner result with a valid "
+                "output class")
+        self._go(ASSESSED, "classified as %s (rating %s)"
+                 % (scanner_result["class"],
+                    scanner_result.get("rating")))
+
+    def attest(self, attestation_valid: bool):
+        self._require(ASSESSED)
+        if attestation_valid is not True:
+            raise TransitionError(
+                "attest requires a cryptographically valid "
+                "Attestation v2 bundle")
+        self._go(ATTESTED, "valid attestation anchored")
+
+    def pq_ready(self, claim_active: bool,
+                 succession_committed: bool):
+        self._require(ATTESTED)
+        if claim_active is not True:
+            raise TransitionError(
+                "PQREADY requires the claim to be ACTIVE in the "
+                "registry (confirmation depth reached)")
+        if succession_committed is not True:
+            raise TransitionError(
+                "PQREADY requires a pre-committed succession "
+                "reference, so the PQ identity can rotate "
+                "without trust")
+        self._go(PQREADY, "claim active, succession committed")
+
+    def begin_migration(self, pq_consensus_output: bool):
+        self._require(PQREADY)
+        if pq_consensus_output is not True:
+            raise TransitionError(
+                "MIGRATING requires a consensus-recognised "
+                "post-quantum output type (PQ-SPENDABLE). None "
+                "exists on Bitcoin today; the output stays "
+                "PQ-COMMITTED.")
+        self._pq_spendable = True
+        self._go(MIGRATING,
+                 "consensus PQ output available; migration begun")
+
+    def complete_migration(self, depth: int, required_depth: int):
+        self._require(MIGRATING)
+        if int(depth) < int(required_depth):
+            raise TransitionError(
+                "migration transaction depth %d below required "
+                "%d" % (depth, required_depth))
+        self._go(MIGRATED, "migration confirmed at depth %d"
+                 % depth)
+
+    def flag_conflict(self, reason: str):
+        self._require(UNASSESSED, ASSESSED, ATTESTED, PQREADY,
+                      MIGRATING)
+        self._go(CONFLICT, reason)
+
+    def fail(self, reason: str):
+        self._go(FAILED, reason)
+
+    def report(self) -> dict:
+        return {
+            "reference": self.reference,
+            "state": self.state,
+            "capability": capability_status(self._pq_spendable),
+            "history": list(self.history),
+        }
 
 STANDING_RULES = [
     "Never reuse an address after spending from it. A spend reveals "
@@ -74,6 +227,7 @@ def protection_plan(results) -> dict:
                                      "this address")
             stay.append(entry)
     return {
+        "capability": capability_status(),
         "stay": stay,
         "sweep_to_fresh_hash_protected": sweep,
         "inspect": inspect_list,
@@ -152,6 +306,12 @@ def emergency_migration_plan(results) -> dict:
 
 def render_plan(plan: dict) -> str:
     lines = ["PROTECTION PLAN", "=" * 60]
+    cap = plan.get("capability") or capability_status()
+    lines.append("Capability: %s (PQ-committed: %s, "
+                 "PQ-spendable: %s)"
+                 % (cap["capability"], cap["pq_committed"],
+                    cap["pq_spendable"]))
+    lines.append(cap["pq_spendable_note"])
     for section, key in (
             ("Safe where they are", "stay"),
             ("Sweep to fresh hash-protected addresses",

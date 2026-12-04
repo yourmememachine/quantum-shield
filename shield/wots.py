@@ -29,6 +29,8 @@ LEN = LEN1 + LEN2  # 67
 __all__ = [
     "N", "W", "LEN1", "LEN2", "LEN",
     "WOTSKeyPair", "keygen", "sign", "verify", "public_key_hash",
+    "sign_digest", "verify_digest", "pk_from_sig",
+    "pk_from_sig_digest",
 ]
 
 
@@ -118,9 +120,12 @@ def _base_w(data: bytes, out_len: int) -> list:
     return out
 
 
-def _message_digits(message: bytes) -> list:
-    """base_w digits of SHA-256(message) plus the WOTS+ checksum."""
-    digest = _sha256(message)
+def _digits_from_digest(digest: bytes) -> list:
+    """base_w digits of a raw 32-byte digest plus the WOTS+
+    checksum (RFC 8391 section 3.1: the checksum is computed
+    over the base_w encoding of the message digest)."""
+    if len(digest) != N:
+        raise ValueError("digest must be 32 bytes")
     digits = _base_w(digest, LEN1)
     checksum = sum(W - 1 - d for d in digits)
     # RFC 8391: the checksum is left-shifted so its bits fill the
@@ -129,6 +134,11 @@ def _message_digits(message: bytes) -> list:
     csum_bytes = (checksum << shift).to_bytes(2, "big")
     csum_digits = _base_w(csum_bytes, LEN2)
     return digits + csum_digits
+
+
+def _message_digits(message: bytes) -> list:
+    """base_w digits of SHA-256(message) plus the checksum."""
+    return _digits_from_digest(_sha256(message))
 
 
 class WOTSKeyPair:
@@ -140,54 +150,106 @@ class WOTSKeyPair:
         self.public_key = public_key
 
 
-def _secret_element(sk_seed: bytes, index: int) -> bytes:
-    adrs = _Adrs()
+def _secret_element(sk_seed: bytes, index: int,
+                    ots_index: int = 0) -> bytes:
+    adrs = _Adrs(ots_index)
     adrs.set_chain(index)
     adrs.set_hash(0)
     adrs.set_key_and_mask(0)
     return _prf(sk_seed, adrs.bytes())
 
 
-def keygen(sk_seed: bytes, pub_seed: bytes) -> WOTSKeyPair:
-    """Derive a WOTS+ key pair from a 32-byte secret seed and public seed."""
+def keygen(sk_seed: bytes, pub_seed: bytes,
+           ots_index: int = 0) -> WOTSKeyPair:
+    """Derive a WOTS+ key pair from a 32-byte secret seed and
+    public seed. ``ots_index`` is the RFC 8391 OTS address of
+    this key inside a larger scheme (XMSS leaf index); the
+    standalone one-time scheme uses 0."""
     if len(sk_seed) != N or len(pub_seed) != N:
         raise ValueError("seeds must be 32 bytes")
     parts = []
     for i in range(LEN):
-        adrs = _Adrs()
+        adrs = _Adrs(ots_index)
         adrs.set_chain(i)
-        sk = _secret_element(sk_seed, i)
+        sk = _secret_element(sk_seed, i, ots_index)
         parts.append(_chain(sk, 0, W - 1, pub_seed, adrs))
     return WOTSKeyPair(sk_seed, pub_seed, b"".join(parts))
 
 
-def sign(message: bytes, keypair: WOTSKeyPair) -> bytes:
-    """Sign a message. WARNING: one key, one signature, ever. Use the
-    stateful key ring (shield.stateful) so this cannot be misused."""
-    digits = _message_digits(message)
+def _sign_digits(digits, keypair: WOTSKeyPair,
+                 ots_index: int = 0) -> bytes:
     parts = []
     for i in range(LEN):
-        adrs = _Adrs()
+        adrs = _Adrs(ots_index)
         adrs.set_chain(i)
-        sk = _secret_element(keypair.sk_seed, i)
-        parts.append(_chain(sk, 0, digits[i], keypair.pub_seed, adrs))
+        sk = _secret_element(keypair.sk_seed, i, ots_index)
+        parts.append(_chain(sk, 0, digits[i], keypair.pub_seed,
+                            adrs))
     return b"".join(parts)
+
+
+def sign(message: bytes, keypair: WOTSKeyPair) -> bytes:
+    """Sign a message (its SHA-256 digest is what is encoded).
+    WARNING: one key, one signature, ever. Use the stateful
+    key ring (shield.stateful) so this cannot be misused."""
+    return _sign_digits(_message_digits(message), keypair)
+
+
+def sign_digest(digest: bytes, keypair: WOTSKeyPair,
+                ots_index: int = 0) -> bytes:
+    """Sign a raw 32-byte digest directly (no extra hash).
+    This is the form an XMSS layer needs: RFC 8391 XMSS signs
+    the H_msg output, which is already a digest."""
+    return _sign_digits(_digits_from_digest(digest), keypair,
+                        ots_index)
+
+
+def pk_from_sig_digest(digest: bytes, signature: bytes,
+                       pub_seed: bytes,
+                       ots_index: int = 0) -> bytes:
+    """Reconstruct the WOTS+ public key from a signature over a
+    raw digest - the adapter operation an XMSS layer needs to
+    compute a leaf from a signature (RFC 8391 section 3.1.3's
+    verification computation, returning the key instead of a
+    boolean)."""
+    if len(signature) != LEN * N:
+        raise ValueError("bad WOTS+ signature length")
+    digits = _digits_from_digest(digest)
+    parts = []
+    for i in range(LEN):
+        adrs = _Adrs(ots_index)
+        adrs.set_chain(i)
+        element = signature[i * N:(i + 1) * N]
+        parts.append(
+            _chain(element, digits[i], W - 1 - digits[i],
+                   pub_seed, adrs))
+    return b"".join(parts)
+
+
+def pk_from_sig(message: bytes, signature: bytes,
+                pub_seed: bytes, ots_index: int = 0) -> bytes:
+    """Reconstruct the public key from a message-mode signature."""
+    return pk_from_sig_digest(_sha256(message), signature,
+                              pub_seed, ots_index)
 
 
 def verify(message: bytes, signature: bytes, public_key: bytes,
            pub_seed: bytes) -> bool:
     if len(signature) != LEN * N or len(public_key) != LEN * N:
         return False
-    digits = _message_digits(message)
-    parts = []
-    for i in range(LEN):
-        adrs = _Adrs()
-        adrs.set_chain(i)
-        element = signature[i * N:(i + 1) * N]
-        parts.append(
-            _chain(element, digits[i], W - 1 - digits[i], pub_seed, adrs))
-    candidate = b"".join(parts)
+    candidate = pk_from_sig(message, signature, pub_seed)
     # constant-time-ish comparison for equal-length byte strings
+    import hmac as _hmac
+    return _hmac.compare_digest(candidate, public_key)
+
+
+def verify_digest(digest: bytes, signature: bytes,
+                  public_key: bytes, pub_seed: bytes,
+                  ots_index: int = 0) -> bool:
+    if len(signature) != LEN * N or len(public_key) != LEN * N:
+        return False
+    candidate = pk_from_sig_digest(digest, signature, pub_seed,
+                                   ots_index)
     import hmac as _hmac
     return _hmac.compare_digest(candidate, public_key)
 

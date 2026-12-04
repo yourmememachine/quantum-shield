@@ -1,11 +1,23 @@
 # quantum-shield
 
-A post-quantum protection layer for Bitcoin: WOTS+ hash-based
-signatures, a local quantum-exposure scanner for addresses, on-chain
-ownership commitments, and a vault policy engine.
+A post-quantum protection layer for Bitcoin: hash-based
+signatures (WOTS+ and XMSS), a local quantum-exposure scanner
+for addresses, authenticated on-chain ownership attestations,
+a claims registry, and a vault policy / migration engine.
 
 Pure Python 3.12 standard library. No dependencies, no network
 access, no real keys, nothing is ever broadcast.
+
+> **Status: research implementation - v0.2 prototype.**
+> This is not a production release. It has passed one external
+> review round (score 0.55, NO-SHIP as a serious security
+> product), a full fix round, and its own test suite; a second
+> external review round is pending. The pure-Python crypto is
+> not constant-time and has not been audited. Do not protect
+> real funds with it. The review record, including everything
+> the reviewer found wrong, is in [WAR_ROOM.md](WAR_ROOM.md);
+> the organisation and its ship gates are in
+> [ORG.md](ORG.md).
 
 ## Honest scope - read this first
 
@@ -41,12 +53,18 @@ The full threat model is in [SHIELD.md](SHIELD.md).
 
 | Module | What it does |
 |---|---|
-| `shield/wots.py` | WOTS+ one-time signatures (SHA-256, RFC 8391 parameters: n=32, w=16, len=67) |
-| `shield/stateful.py` | Stateful key ring: a key index can never sign twice (persisted state, fail-closed) |
+| `shield/wots.py` | WOTS+ one-time signatures (SHA-256, RFC 8391 parameters: n=32, w=16, len=67), incl. digest-mode signing and public-key reconstruction from signatures |
+| `shield/xmss.py` | XMSS (RFC 8391, height 10) - the long-term PQ credential; seat-contributed orchestration integrated with the journal store |
+| `shield/stateful.py` | Stateful key discipline: hash-chained, fsync'd reservation journal, single-writer lock, rollback detection against on-chain state anchors |
+| `shield/secp256k1.py` | Pure-Python ECDSA + Bitcoin signed-message format (legacy authorisation only; not constant-time) |
 | `shield/scanner.py` | Local quantum-exposure classification of addresses / scripts / descriptors |
-| `shield/commitment.py` | OP_RETURN commitment payloads, unsigned tx templates, PQ ownership proofs |
+| `shield/commitment.py` | v1 OP_RETURN commitment payloads and unsigned tx templates (superseded by Attestation v2 for new claims) |
+| `shield/attestation.py` | Attestation v2: salted, domain-separated records authorised by BOTH the Bitcoin key (ECDSA) and the PQ key |
+| `shield/registry.py` | Claims registry: deterministic conflict resolution, confirmation-depth gating |
 | `shield/succession.py` | Pre-committed key succession: each commitment commits to the next PQ key's hash, so a burned/lost key rotates without reuse |
-| `shield/policy.py` | Protection plans + emergency migration plan structure |
+| `shield/policy.py` | Protection plans, the migration state machine, and the PQ-COMMITTED / PQ-SPENDABLE capability boundary |
+| `shield/verify.py` | Standalone attestation verifier - bundle + chain anchor only, no signer state |
+| `seat_code/` | The external review seat's round-1 code contributions, verbatim, with the integration record |
 
 See also: [SHIELD.md](SHIELD.md) (threat model and limits),
 [BTC_INTEGRATION.md](BTC_INTEGRATION.md) (how the classes and the

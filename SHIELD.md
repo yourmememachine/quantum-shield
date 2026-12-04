@@ -58,39 +58,119 @@ change addresses, and fees that confirm quickly).
 
 1. **WOTS+ signatures** (`shield/wots.py`): Winternitz one-time
    signatures over SHA-256 with RFC 8391 parameters (n=32, w=16,
-   len_1=64, len_2=3, len=67), the same scheme family standardised
-   inside XMSS. Public key and signature are each 2,144 bytes.
-2. **Stateful discipline** (`shield/stateful.py`): WOTS+ is a
-   one-time scheme. Reuse is catastrophic, so the key ring derives
-   keys by index from a master seed, persists every used index to
-   a state file, marks the index used **before** signing
-   (fail-closed), and refuses - across restarts - to ever sign
-   twice with one index.
-3. **Exposure scanner** (`shield/scanner.py`): local base58check /
+   len_1=64, len_2=3, len=67). Public key and signature are each
+   2,144 bytes. The module also exposes digest-mode signing and
+   public-key reconstruction from a signature - the operation an
+   XMSS verifier needs.
+2. **XMSS** (`shield/xmss.py`): the long-term PQ credential -
+   1,024 WOTS+ leaves under one Merkle root (RFC 8391, height
+   10), with H_msg randomisation and masked tree hashing. The
+   orchestration was contributed by the external review seat
+   and integrated with our WOTS+ adapter and journal store
+   (see WAR_ROOM.md). Bare WOTS+ remains for single-use proofs.
+3. **Stateful discipline** (`shield/stateful.py`): one-time
+   keys are reserved through a hash-chained, fsync'd
+   write-ahead journal under a single-writer lock, **before**
+   signing (fail-closed: a crash burns a key, it never reuses
+   one). The journal's head digest and entry count form a
+   state anchor that is embedded in attestations; opening a
+   ring whose journal sits below an anchored high-water mark
+   - exactly what restoring an old backup produces - fails
+   closed with a rollback error.
+4. **Exposure scanner** (`shield/scanner.py`): local base58check /
    bech32 / bech32m decoding plus script and descriptor
-   classification, mapped to Bitcoin Core's own output types (see
-   BTC_INTEGRATION.md). Where the truth needs chain data it
-   reports UNKNOWN instead of guessing.
-4. **Commitments** (`shield/commitment.py`): a payload binding
-   {WOTS+ public-key hash, address, timestamp, nonce}; only its
-   SHA256d hash goes on-chain, in an OP_RETURN output of 38 bytes
-   total - inside even the historical 80-byte data-carrier limit
-   (see BTC_INTEGRATION.md). The payload stays off-chain with the
-   owner. Ownership is later proven by a WOTS+ signature over the
-   commitment hash - a signature that can be created **after**
-   ECDSA falls, not only before it.
-5. **Key succession** (`shield/succession.py`): every commitment
-   can pre-commit to the hash of the next WOTS+ key, forming a
+   classification, mapped to Bitcoin Core's own output types
+   (see BTC_INTEGRATION.md). Its model is UTXO/script-based
+   where the supplied data allows: a scriptPubKey or descriptor
+   classifies definitively; an address alone classifies only
+   its type, and anything that depends on chain history -
+   above all whether a hash-protected output has been spent
+   from - is reported UNKNOWN, never inferred.
+5. **Attestation v2** (`shield/attestation.py`): the v1 bare
+   hash commitment (still in `shield/commitment.py` for the
+   OP_RETURN carrier and transaction templates) proved nothing
+   about control - anyone could commit anyone's address. V2 is
+   a canonical, versioned, domain-separated record carrying
+   the scriptPubKey reference, the PQ key, a succession
+   reference, the signer-state digest, policy fields, and a
+   random 256-bit salt (the anchor is a *hiding* commitment;
+   the preimage stays off-chain until reveal). Only the
+   32-byte anchor goes on-chain. Two authorisations sign the
+   anchor, and a claim is valid only if **both** verify: an
+   ECDSA signature by the Bitcoin spending key (Bitcoin
+   signed-message format, `shield/secp256k1.py`) and a PQ
+   proof of possession.
+6. **Claims registry** (`shield/registry.py`): deterministic
+   conflict rules. An invalid claim is rejected outright. A
+   competing claim takes over only via the pre-committed
+   succession chain, or as a same-identity refresh; anything
+   else is CONTESTED and never silently replaces the standing
+   claim. Claims become ACTIVE only at a configurable
+   confirmation depth; a depth drop suspends them.
+7. **Key succession** (`shield/succession.py`): every claim
+   pre-commits to the hash of the next PQ key, forming a
    verifiable chain. A burned or lost key rotates to the
-   pre-committed successor instead of stranding the claim, and no
-   key is ever reused to do it.
-6. **Policy engine** (`shield/policy.py`): turns scanner results
-   into stay / sweep / inspect decisions, the standing rules
-   (never reuse, spend-window hygiene), and an emergency
-   migration plan structure - with its own honest limit printed
-   inside it: a pre-signed ECDSA transaction is forgeable once
-   ECDSA falls, so pre-signing buys speed only in the window
-   where a break is known but not yet exploited.
+   pre-committed successor instead of stranding the claim.
+8. **Policy engine + migration state machine**
+   (`shield/policy.py`): stay / sweep / inspect decisions, the
+   standing rules, an emergency migration plan structure, and
+   the lifecycle Unassessed, Assessed, Attested, PQReady,
+   Migrating, Migrated (plus Conflict / Failed), each
+   transition gated on cryptographic preconditions. Every plan
+   and report carries the capability boundary in writing:
+   **PQ-COMMITTED** (evidence exists - true today) is not
+   **PQ-SPENDABLE** (spending under PQ authorisation -
+   requires Bitcoin consensus support; false today, and the
+   Migrating transition is unreachable until it exists).
+9. **Standalone verifier** (`shield/verify.py`): validates a
+   bundle using only the bundle and the chain anchor - no
+   signer state, no registry, no database. The verifier pins
+   the PQ suite out of band; a bundle cannot select the
+   algorithm it is verified under.
+
+### What an attestation proves - precisely
+
+A valid Attestation v2 proves that, at anchoring time, its
+creator controlled **both** the Bitcoin spending key for the
+referenced output **and** the named PQ key, and bound them
+together with the stated succession and policy fields. It
+does **not** prove legal or beneficial ownership of the coins.
+It confers **no** consensus spending rights: Bitcoin nodes do
+not know the record exists. It is evidence - timestamped while
+forging the legacy half was infeasible - for whatever
+recognition or recovery process exists when it is revealed.
+The legacy authorisation covers P2PKH and P2WPKH references
+only; P2SH, P2WSH, P2TR, P2PK and multisig references are
+rejected by the verifier rather than approximated, because a
+compact message signature does not prove those spending
+policies.
+
+## Q-day playbook (incident summary)
+
+If a cryptographically relevant quantum computer is credibly
+announced or demonstrated:
+
+1. **Validate the announcement** - independent reproduction
+   or a verified quantum-attributable theft; do not react to
+   press releases alone.
+2. **Freeze exposure** - stop all spends from exposed outputs
+   (P2PK, P2MS, P2TR, spent-from); every spend from them is a
+   race.
+3. **Verify credentials** - re-run the standalone verifier
+   over every attestation bundle against its chain anchor;
+   confirm signer state against the anchored state digests
+   (rollback check) before trusting any PQ key.
+4. **Prioritise exposed outputs** - sweep in value order to
+   fresh hash-protected addresses with next-block fees; the
+   pre-signed emergency plan (policy engine) is the checklist.
+5. **Migrate only to consensus-recognised PQ conditions** -
+   if a PQ output type has activated, migrate under the state
+   machine (PQReady, Migrating, Migrated); if none has, coins
+   stay hash-protected and claims stay PQ-COMMITTED - do not
+   let urgency blur that boundary.
+6. **Retire** - after migration, retire the legacy claims,
+   rotate PQ identities through the succession chain, and
+   publish the final claim state.
 
 ## Measured performance
 
@@ -115,6 +195,10 @@ a few thousand SHA-256 compressions per operation.
 
 ## Limits - stated plainly
 
+* **Status: research implementation (v0.2 prototype).** The
+  pure-Python cryptography is not constant-time, the package
+  has had one external review round (0.55) plus this fix
+  round - not an audit - and it must not protect real funds.
 * This layer cannot change Bitcoin's consensus rules. Nothing
   here makes an on-chain spend quantum-resistant; spends are
   still ECDSA/Schnorr until Bitcoin adopts post-quantum outputs.
@@ -138,9 +222,11 @@ a few thousand SHA-256 compressions per operation.
 
 See NOVELTY.md for the comparison against BIP-360, Project
 Eleven's Yellowpages, the OP_CAT / Lamport line of work, QRL, and
-the commit/reveal proposals. Short version: the components all
-exist somewhere; the combination, the on-chain (not
-registry-hosted) anchoring, the live post-Q-day authentication,
-and the pre-committed succession chain are what this package
-adds - and NOVELTY.md says exactly that, with the table to back
-it.
+the commit/reveal proposals. Short version, tightened after
+external review: the scanner and registry concepts exist at
+Project Eleven, and the components all exist somewhere. The
+defensible novelty is the rigorous ownership-continuity
+lifecycle as one system - authenticated attestation,
+deterministic conflict resolution, pre-committed succession,
+and the migration state machine - and NOVELTY.md says exactly
+that, with the table to back it.

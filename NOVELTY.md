@@ -16,6 +16,31 @@ earlier effort does the same thing, the table says so.
 | **Solana Winternitz Vault / Winterwallet** (Jan 2025) | Opt-in on-chain vault on Solana: funds locked under WOTS authorisation, fresh vault per spend, no protocol change needed because Solana has programs. | Proof that "opt-in WOTS vault, no fork" is a viable product shape - on a chain with a program model. | Bitcoin has no program layer, so the vault half of that shape is impossible on Bitcoin today; the shield implements the half that **is** possible (commitments, scanning, policy, custody) and says so. |
 | **PACT** (commitment timestamping for holders who cannot move) | Holders hash an EC signature + salt into a 32-byte commitment, batched by a pooling service into a Merkle root anchored via OP_RETURN; reveals nothing about the address. | OP_RETURN-anchored commitments as pre-Q-day evidence; privacy care about what the anchor reveals. | PACT's secret is a **pre-made EC signature** - static proof, made before Q-day, of control at that time. The shield binds a **PQ key** that can authenticate **new** statements after Q-day (rotations, migration instructions), and its anchor is per-owner and self-custodial rather than pooled. PACT's address-hiding is stronger than this shield's (our OP_RETURN hash also hides the address - only the hash is on-chain - but the funding transaction can still link the anchor to the funder's other activity; see SHIELD.md limits). |
 
+## The stricter verdict after external review (round 1)
+
+The external review seat scored novelty 0.35 and pushed back
+on the framing above, correctly: **the scanner concept and
+the registry concept both exist at Project Eleven**, and
+"we combined known parts" is a weak claim if it is the whole
+claim. The defensible novelty is narrower and more specific
+than a combination:
+
+**The rigorous ownership-continuity lifecycle.** No surveyed
+effort treats a PQ claim as a *lifecycle* with authenticated
+state transitions: an attestation that must prove control of
+both keys before it counts (not a bare hash); deterministic
+rules for what happens when claims collide, including the
+post-Q-day case where the legacy key must be assumed broken;
+a successor key committed to before it is needed, so identity
+survives the death of any one-time key; and a migration state
+machine that refuses to call evidence "spendable" until
+consensus does. The individual mechanisms have ancestors -
+pre-rotation in identity systems, registries at Project
+Eleven, commitments in the 2018 literature - but the
+lifecycle, with cryptographic preconditions on every
+transition, is the contribution. The section below is kept
+from the original research with that framing applied.
+
 ## What is actually new here - stated precisely
 
 After the research above, the honest conclusion is:

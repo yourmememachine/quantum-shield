@@ -8,7 +8,7 @@ a claims registry, and a vault policy / migration engine.
 Pure Python 3.12 standard library. No dependencies, no network
 access, no real keys, nothing is ever broadcast.
 
-> **Status: research implementation - v0.7 prototype.**
+> **Status: research implementation - v0.8 prototype.**
 > This is not a production release. Earlier revisions had
 > real defects - an attestation that proved nothing about
 > control, a registry that could destroy its own standing
@@ -42,7 +42,25 @@ access, no real keys, nothing is ever broadcast.
 > the observer exists to survive; and registry rebuild
 > accepted a live observer it could not feed recorded
 > snapshots to, silently judging history against
-> today's chain. The
+> today's chain. The WOTS+ secret-element derivation
+> also deviated from the RFC 8391 construction it was
+> named for, in three stacked particulars: an extra
+> per-leaf seed step that exists in neither the RFC nor
+> conforming implementations, the public seed omitted
+> from the element expansion input, and the general PRF
+> padding used where key generation has its own
+> (PRF_keygen). The scheme was self-consistent, and
+> agreed with the in-tree reference implementation that
+> shared the same derivation, but its keys and
+> signatures were not XMSS-SHA2_10_256 and did not
+> interoperate with conforming implementations; the
+> derivation is corrected in this revision and pinned
+> by conformance fixtures from the reference C
+> implementation of RFC 8391 in the test suite. Keys
+> and signatures produced by earlier revisions are NOT
+> compatible with this revision: the same seed now
+> derives a different (conforming) key, and earlier
+> signatures do not verify against it. The
 > current design closes those defects; the design history
 > is written into the module docstrings and
 > [SHIELD.md](SHIELD.md).
@@ -84,7 +102,7 @@ The full threat model is in [SHIELD.md](SHIELD.md).
 | Module | What it does |
 |---|---|
 | `shield/wots.py` | WOTS+ one-time signatures (SHA-256, RFC 8391 parameters: n=32, w=16, len=67), incl. digest-mode signing and public-key reconstruction from signatures. The advanced single-use alternative - not the default credential |
-| `shield/xmss.py` | XMSS (XMSS-SHA2_10_256, height 10) - the default long-term PQ credential; orchestration cross-checked byte-for-byte against an independent reference implementation; integrated with the journal store; parameter set pinned in the signature wire format |
+| `shield/xmss.py` | XMSS (XMSS-SHA2_10_256, height 10) - the default long-term PQ credential; orchestration cross-checked byte-for-byte against an independent reference implementation, with conformance fixtures from the reference C implementation of RFC 8391 pinned in the test suite; integrated with the journal store; parameter set pinned in the signature wire format |
 | `shield/stateful.py` | Stateful key discipline: hash-chained, fsync'd reservation journal, single-writer lock, rollback/rewrite detection against on-chain state checkpoints (prefix-strict) |
 | `shield/secp256k1.py` | Pure-Python ECDSA + Bitcoin signed-message format (legacy authorisation only; not constant-time) |
 | `shield/scanner.py` | Local quantum-exposure classification of addresses / scripts / descriptors |
@@ -211,7 +229,7 @@ emergency migration plan structure.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests    # 283 tests
+python3 -m unittest discover -s tests    # 298 tests
 python3 benchmark.py                     # WOTS+ timing
 ```
 

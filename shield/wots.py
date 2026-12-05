@@ -7,8 +7,15 @@ Standalone WOTS+ as specified for use inside XMSS in RFC 8391:
 Hash functions follow the RFC 8391 SHA-256 instantiations:
   F(KEY, M)   = SHA-256(toByte(0, 32) || KEY || M)
   PRF(KEY, M) = SHA-256(toByte(3, 32) || KEY || M)
+  PRF_keygen(SK_SEED, PUB_SEED, adrs)
+              = SHA-256(toByte(4, 32) || SK_SEED || PUB_SEED || adrs)
 and chains use the randomised hashing (key + bitmask derived from the
 public seed and the address) that distinguishes WOTS+ from plain WOTS.
+Secret chain elements are expanded from the secret seed with
+PRF_keygen exactly as in RFC 8391 section 3.1.2: the seed itself is
+the input, the public seed is part of the PRF input, and the OTS
+address (with the chain index in its chain field) separates the
+elements - there is no intermediate per-key seed derivation.
 
 A WOTS+ key is ONE-TIME. Signing two different messages with the same
 key destroys its security. This module provides the raw scheme; the
@@ -48,6 +55,15 @@ def _f(key: bytes, msg: bytes) -> bytes:
 
 def _prf(key: bytes, msg: bytes) -> bytes:
     return _sha256(_to_byte(3, 32) + key + msg)
+
+
+def _prf_keygen(sk_seed: bytes, pub_seed: bytes,
+                adrs_bytes: bytes) -> bytes:
+    """RFC 8391 PRF_keygen: SHA-256 over the keygen padding
+    (toByte(4, 32)), the secret seed, the public seed, and the
+    32-byte address."""
+    return _sha256(_to_byte(4, 32) + sk_seed + pub_seed
+                   + adrs_bytes)
 
 
 class _Adrs:
@@ -150,13 +166,17 @@ class WOTSKeyPair:
         self.public_key = public_key
 
 
-def _secret_element(sk_seed: bytes, index: int,
+def _secret_element(sk_seed: bytes, pub_seed: bytes, index: int,
                     ots_index: int = 0) -> bytes:
+    """Chain element ``index`` of the WOTS+ secret key:
+    PRF_keygen over the secret seed and public seed with the
+    OTS address carrying this element's chain index (hash and
+    keyAndMask fields zero), per RFC 8391 section 3.1.2."""
     adrs = _Adrs(ots_index)
     adrs.set_chain(index)
     adrs.set_hash(0)
     adrs.set_key_and_mask(0)
-    return _prf(sk_seed, adrs.bytes())
+    return _prf_keygen(sk_seed, pub_seed, adrs.bytes())
 
 
 def keygen(sk_seed: bytes, pub_seed: bytes,
@@ -171,7 +191,7 @@ def keygen(sk_seed: bytes, pub_seed: bytes,
     for i in range(LEN):
         adrs = _Adrs(ots_index)
         adrs.set_chain(i)
-        sk = _secret_element(sk_seed, i, ots_index)
+        sk = _secret_element(sk_seed, pub_seed, i, ots_index)
         parts.append(_chain(sk, 0, W - 1, pub_seed, adrs))
     return WOTSKeyPair(sk_seed, pub_seed, b"".join(parts))
 
@@ -182,7 +202,8 @@ def _sign_digits(digits, keypair: WOTSKeyPair,
     for i in range(LEN):
         adrs = _Adrs(ots_index)
         adrs.set_chain(i)
-        sk = _secret_element(keypair.sk_seed, i, ots_index)
+        sk = _secret_element(keypair.sk_seed, keypair.pub_seed, i,
+                             ots_index)
         parts.append(_chain(sk, 0, digits[i], keypair.pub_seed,
                             adrs))
     return b"".join(parts)

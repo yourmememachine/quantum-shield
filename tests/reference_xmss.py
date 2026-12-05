@@ -132,9 +132,10 @@ class InMemoryIndexStore:
 
 def _leaf(wots: WOTS, secret_seed: bytes, pub_seed: bytes, idx: int) -> bytes:
     ots_addr = Address(typ=0, ots=idx).encode()
-    # Per-leaf seed derivation is domain-separated and deterministic.
-    leaf_seed = prf(secret_seed, b"XMSS-WOTS-SEED" + ots_addr)
-    pk, _sk = wots.wots_keygen(leaf_seed, ots_addr)
+    # RFC 8391: the WOTS+ key is expanded from the secret seed
+    # directly (PRF_keygen under the leaf's OTS address); there
+    # is no intermediate per-leaf seed derivation.
+    pk, _sk = wots.wots_keygen(secret_seed, ots_addr)
     return ltree(pub_seed, idx, pk)
 
 def xmss_keygen(wots: WOTS, secret_seed: bytes, sk_prf: bytes, pub_seed: bytes) -> tuple[XMSSPrivateKey, XMSSPublicKey]:
@@ -171,8 +172,7 @@ def xmss_sign(wots: WOTS, private: XMSSPrivateKey, message: bytes, state: IndexS
     r = prf(private.sk_prf, _to_byte(idx))
     digest = h_msg(r, private.root, idx, message)
     addr = Address(typ=0, ots=idx).encode()
-    leaf_seed = prf(private.secret_seed, b"XMSS-WOTS-SEED" + addr)
-    _pk, wots_sk = wots.wots_keygen(leaf_seed, addr)
+    _pk, wots_sk = wots.wots_keygen(private.secret_seed, addr)
     sig = wots.wots_sign(digest, wots_sk, addr)
     path = _auth_path(private.levels, idx)
     if len(sig) != LEN*N: raise ValueError("WOTS adapter returned unexpected signature length")

@@ -18,9 +18,12 @@ Conventions (RFC 8391):
 * The message argument is always a raw 32-byte digest (the
   XMSS H_msg output); signing is digest-mode
   (shield.wots.sign_digest), never a second hash.
-* The adapter's secret key is simply the per-leaf seed the
-  XMSS layer derives; WOTS+ chain secrets are re-derived from
-  it deterministically.
+* The adapter's secret key is the XMSS secret seed itself.
+  Each leaf's WOTS+ chain secrets are expanded from it with
+  PRF_keygen (RFC 8391 section 3.1.2), the leaf's OTS address
+  binding the expansion to that leaf - the XMSS layer passes
+  the secret seed through unchanged, with no intermediate
+  per-leaf seed derivation.
 """
 
 from __future__ import annotations
@@ -44,7 +47,9 @@ class WotsAdapter:
 
     def wots_keygen(self, seed_material: bytes, address: bytes):
         """Return (public_key, secret_key). The secret key is
-        the leaf seed itself; chain secrets derive from it."""
+        the seed material itself (the XMSS secret seed); chain
+        secrets are expanded from it by PRF_keygen under the
+        address."""
         ots = self._ots(address)
         kp = wots.keygen(seed_material, self._pub_seed,
                          ots_index=ots)

@@ -223,6 +223,68 @@ class TestCoreObserverTxindex(unittest.TestCase):
         self.assertIsNone(observer.anchor_observation("nope"))
 
 
+class _EntryTransport(_IndexTransport):
+    """A node whose getindexinfo reply carries a
+    caller-chosen txindex entry value, so the probe's
+    shape validation can be exercised directly."""
+
+    def __init__(self, entry):
+        super().__init__()
+        self.entry = entry
+
+    def __call__(self, method, params):
+        if method == "getindexinfo":
+            return {"txindex": self.entry}
+        return super().__call__(method, params)
+
+
+class TestTxindexProbeShape(unittest.TestCase):
+    """The txindex entry of a getindexinfo reply has one
+    exact shape in Core - an object with a boolean
+    'synced' and an integer 'best_block_height'. Any other
+    value under the 'txindex' key is malformed and must
+    raise ObserverConfigurationError, never be read by
+    truthiness as 'index available'."""
+
+    def _assert_malformed(self, entry):
+        observer = chain.CoreObserver(_EntryTransport(entry),
+                                      network="mainnet")
+        with self.assertRaises(chain.ObserverConfigurationError):
+            observer.txindex_available()
+
+    def test_txindex_entry_none_is_malformed(self):
+        self._assert_malformed(None)
+
+    def test_txindex_entry_string_is_malformed(self):
+        self._assert_malformed("txindex")
+
+    def test_txindex_entry_integer_is_malformed(self):
+        self._assert_malformed(1)
+
+    def test_txindex_entry_unexpected_object_is_malformed(self):
+        self._assert_malformed(["synced", True])
+
+    def test_txindex_entry_wrong_fields_is_malformed(self):
+        self._assert_malformed({"enabled": True})
+
+    def test_txindex_entry_wrong_field_types_is_malformed(self):
+        self._assert_malformed({"synced": "yes",
+                                "best_block_height": 110})
+        self._assert_malformed({"synced": True,
+                                "best_block_height": "110"})
+
+    def test_txindex_entry_not_synced_counts_unavailable(self):
+        # The index exists but has not caught up: plain
+        # lookups against it could miss confirmed
+        # transactions, so it counts as unavailable and
+        # lookups take the block-hash path instead.
+        observer = chain.CoreObserver(
+            _EntryTransport({"synced": False,
+                             "best_block_height": 110}),
+            network="mainnet")
+        self.assertFalse(observer.txindex_available())
+
+
 # ---- complete-shape migration binding ----
 
 def _multi_observer():

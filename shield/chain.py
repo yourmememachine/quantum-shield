@@ -343,7 +343,18 @@ class CoreObserver:
     assume a transaction index:
 
     * On first lookup it probes ``getindexinfo`` and
-      records whether a txindex is present.
+      records whether a txindex is present. Core omits
+      indexes that are not running from the reply's map
+      (an absent ``txindex`` entry is the default node's
+      answer), and a present entry has a fixed shape - an
+      object with a boolean ``synced`` and an integer
+      ``best_block_height``. The probe validates that
+      shape exactly: a present entry of any other form
+      raises :class:`ObserverConfigurationError` rather
+      than being read by truthiness, and an index that
+      has not finished syncing counts as unavailable,
+      because lookups against it can miss confirmed
+      transactions.
     * With a txindex, plain lookups are used.
     * Without one, a lookup needs a block hash - supplied
       per call (``anchor_observation(txid, block_hash)``,
@@ -426,11 +437,26 @@ class CoreObserver:
         self._block_hash_hints[txid] = block_hash
 
     def txindex_available(self) -> bool:
-        """Whether the node reports a transaction index.
-        Probed once via ``getindexinfo`` and cached. Raises
-        ObserverConfigurationError when the probe itself
-        fails: an observer that cannot establish its own
-        mode must not guess one."""
+        """Whether the node reports a usable transaction
+        index. Probed once via ``getindexinfo`` and cached.
+        Raises ObserverConfigurationError when the probe
+        itself fails or the reply's txindex entry is
+        malformed: an observer that cannot establish its
+        own mode must not guess one.
+
+        Core's reply is a map of the indexes that are
+        running; a default node simply has no ``txindex``
+        entry, and that absence is the answer. A present
+        entry is an object of one fixed shape -
+        ``{"synced": bool, "best_block_height": int}`` -
+        and anything else (a null, a string, a number, an
+        object missing those fields or carrying them in
+        the wrong types) is malformed, never read by
+        truthiness. An entry reporting ``synced: false``
+        counts as unavailable: the index exists but has
+        not caught up, so plain lookups against it could
+        miss confirmed transactions exactly as if it were
+        absent."""
         if self._txindex is None:
             try:
                 info = self._rpc("getindexinfo", [])
@@ -445,8 +471,26 @@ class CoreObserver:
                     "getindexinfo returned %r, not an index "
                     "map: cannot establish whether this node "
                     "has a transaction index" % (info,))
-            entry = info.get("txindex")
-            self._txindex = bool(entry) and entry is not False
+            if "txindex" not in info:
+                self._txindex = False
+                return self._txindex
+            entry = info["txindex"]
+            synced = entry.get("synced") \
+                if isinstance(entry, dict) else None
+            height = entry.get("best_block_height") \
+                if isinstance(entry, dict) else None
+            if not isinstance(entry, dict) \
+                    or not isinstance(synced, bool) \
+                    or not isinstance(height, int) \
+                    or isinstance(height, bool):
+                raise ObserverConfigurationError(
+                    "getindexinfo txindex entry %r does not "
+                    "have Core's shape (an object with a "
+                    "boolean 'synced' and an integer "
+                    "'best_block_height'): cannot establish "
+                    "whether this node has a transaction "
+                    "index" % (entry,))
+            self._txindex = synced
         return self._txindex
 
     # -- transport --

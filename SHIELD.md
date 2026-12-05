@@ -58,7 +58,11 @@ change addresses, and fees that confirm quickly).
 
 1. **WOTS+ signatures** (`shield/wots.py`): Winternitz one-time
    signatures over SHA-256 with RFC 8391 parameters (n=32, w=16,
-   len_1=64, len_2=3, len=67). Public key and signature are each
+   len_1=64, len_2=3, len=67). Secret chain elements are
+   expanded from the secret seed with PRF_keygen - the
+   keygen-padded PRF over the secret seed, the public seed, and
+   the element's address - exactly as in RFC 8391 section
+   3.1.2. Public key and signature are each
    2,144 bytes. The module also exposes digest-mode signing and
    public-key reconstruction from a signature - the operation an
    XMSS verifier needs.
@@ -75,10 +79,17 @@ change addresses, and fees that confirm quickly).
    precisely: the parameters match the RFC 8391
    XMSS-SHA2_10_256 set and are pinned by tests;
    correctness rests on sign/verify round-trips, tamper
-   rejection, and byte-level agreement with an independent
-   reference implementation - NOT on the RFC's printed
-   test vectors, which are not reproduced here, so RFC
-   conformance is not claimed beyond that evidence.
+   rejection, byte-level agreement with an independent
+   in-tree reference implementation, and conformance
+   fixtures pinned in tests/test_xmss_conformance.py -
+   outputs of the reference C implementation of RFC 8391
+   (the public root, individual leaves, and complete
+   signature bodies for fixed seed material) that this
+   implementation must reproduce byte-for-byte, and whose
+   signatures it must verify. On that evidence the
+   construction is RFC 8391 XMSS-SHA2_10_256. The RFC's
+   own printed test vectors are a separate artefact and
+   are not reproduced here.
 3. **Stateful discipline** (`shield/stateful.py`): one-time
    keys are reserved through a hash-chained, fsync'd
    write-ahead journal under a single-writer lock, **before**
@@ -278,7 +289,7 @@ a few thousand SHA-256 compressions per operation.
 
 ## Limits - stated plainly
 
-* **Status: research implementation (v0.7 prototype).** The
+* **Status: research implementation (v0.8 prototype).** The
   pure-Python cryptography is not constant-time; the package
   has been through several design revisions - not an audit -
   and it must not protect real funds. The current record
@@ -343,6 +354,26 @@ a few thousand SHA-256 compressions per operation.
   load those snapshots is rejected with an error naming
   the two modes, rather than silently judging the
   recorded history against today's chain facts.
+  The v0.8 revision corrects the WOTS+ secret-element
+  derivation, which deviated from RFC 8391 in three
+  stacked particulars: it first derived an intermediate
+  per-leaf seed (a step that exists in neither the RFC
+  nor conforming implementations), it omitted the public
+  seed from the element expansion input, and it used the
+  general PRF padding where key generation has its own
+  (PRF_keygen). The result was self-consistent - and
+  agreed with the in-tree reference implementation, which
+  shared the same derivation - but it was not
+  XMSS-SHA2_10_256: its keys and signatures did not
+  interoperate with conforming implementations. The
+  derivation now follows PRF_keygen exactly, and outputs
+  of the reference C implementation of the RFC are
+  pinned as conformance fixtures in the test suite.
+  Because the derivation changed, WOTS+ and XMSS keys
+  and signatures produced by earlier revisions are not
+  compatible with this revision: the same seed derives
+  a different key, and earlier signatures do not verify
+  against it.
 * This layer cannot change Bitcoin's consensus rules. Nothing
   here makes an on-chain spend quantum-resistant; spends are
   still ECDSA/Schnorr until Bitcoin adopts post-quantum outputs.

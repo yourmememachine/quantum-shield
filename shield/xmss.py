@@ -28,8 +28,15 @@ cross-checked byte-for-byte. Two integration points matter:
 
 Key derivation: an XMSS key pair is derived from one 32-byte
 master seed by domain-separated hashing into the three RFC
-seeds (secret seed, SK PRF, public seed). Leaf WOTS+ seeds
-are derived per leaf exactly as in that orchestration.
+seeds (secret seed, SK PRF, public seed). Each leaf's WOTS+
+key is then expanded from the secret seed with PRF_keygen
+exactly as in RFC 8391: no intermediate per-leaf seed step,
+the public seed inside the PRF input, and the keygen padding
+(toByte(4, 32)) separating key generation from the general
+PRF. An earlier revision of this module derived a per-leaf
+seed first and expanded elements with the general PRF; that
+construction was not RFC 8391 and its keys and signatures are
+not compatible with this revision (see SHIELD.md).
 
 SLH-DSA (stateless) is the documented future alternative;
 it is deferred rather than half-implemented: a stateless
@@ -64,11 +71,16 @@ stated precisely:
   independently written reference implementation
   (tests/test_interop.py) - two independent code paths
   agreeing byte-for-byte on hashes and signatures.
-* NOT claimed: conformance against the RFC 8391 printed test
-  vectors. Those vectors are not reproduced here (a vector
-  typed from memory would be worse than none), so RFC
-  conformance rests on the structural and cross-implementation
-  evidence above, and the docs say so wherever it matters.
+* Conformance fixtures: outputs of the reference C
+  implementation of RFC 8391 for this parameter set - the
+  public root, individual leaves, and complete signature
+  bodies for fixed seed material - are pinned as constants
+  in tests/test_xmss_conformance.py, and this implementation
+  must reproduce them byte-for-byte and verify the
+  reference-produced signatures. That is the evidence for
+  calling the construction RFC 8391 XMSS-SHA2_10_256; the
+  RFC's own printed test vectors are a separate artefact and
+  are not reproduced here.
 """
 
 from __future__ import annotations
@@ -195,8 +207,7 @@ def _tree_parent(pub_seed: bytes, height: int, parent_index: int,
 def _leaf(adapter: WotsAdapter, secret_seed: bytes,
           pub_seed: bytes, idx: int) -> bytes:
     ots_addr = Address(typ=0, ots=idx).encode()
-    leaf_seed = prf(secret_seed, b"XMSS-WOTS-SEED" + ots_addr)
-    pk, _sk = adapter.wots_keygen(leaf_seed, ots_addr)
+    pk, _sk = adapter.wots_keygen(secret_seed, ots_addr)
     return ltree(pub_seed, idx, pk)
 
 
@@ -276,9 +287,8 @@ class XMSSKeyPair:
         r = prf(private.sk_prf, _to_byte(idx))
         digest = h_msg(r, private.root, idx, message)
         addr = Address(typ=0, ots=idx).encode()
-        leaf_seed = prf(private.secret_seed,
-                        b"XMSS-WOTS-SEED" + addr)
-        _pk, sk = self.adapter.wots_keygen(leaf_seed, addr)
+        _pk, sk = self.adapter.wots_keygen(private.secret_seed,
+                                           addr)
         sig = self.adapter.wots_sign(digest, sk, addr)
         path = _auth_path(private.levels, idx)
         return _SIG_HEADER + _u32(idx) + r + sig \
